@@ -8,8 +8,8 @@ pub fn catalog() -> Vec<Tool> {
     vec![
         tool(
             "godot_run_output",
-            "Reads logs, warnings and errors (with stack traces) from a managed process run or the editor's running game.",
-            json!({"run_id": s("Optional run id. Default: newest process run, else the editor game."), "since": i("Return entries with seq >= since."), "level": s("all (default), warning, or error.")}),
+            "Reads logs, warnings and errors (with stack traces) from a managed process run or the editor's running game. lines, error_count and warning_count are what the game's logger saw after the MCP runtime started (prints, push_warning, push_error, engine errors). debugger_errors is the complete list the editor's Debugger > Errors tab counts, kept for the whole run: engine WARNING/ERROR lines, script errors and the GDScript analyzer's warnings (UNUSED_VARIABLE and the like, sent at script load and never printed), with level, text, file, line, stack, and identical ones grouped with count; error_count and warning_count there count every one. The editor keeps its last game's list after that game ends.",
+            json!({"run_id": s("Optional run id. Default: newest process run, else the editor game."), "since": i("Return entries with seq >= since. With since above 0, debugger_errors has its counts only, not its groups."), "level": s("all (default), warning (warnings and errors), or error. Filters lines and the debugger_errors groups.")}),
             &[],
         ).read_only(),
         tool(

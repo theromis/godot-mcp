@@ -11,6 +11,7 @@ use crate::bridge_protocol::check_runtime_hello;
 use crate::error::{McpError, Result};
 use crate::godot::debug_ctl::DebugCtl;
 use crate::godot::debug_session::{DebugSession, GameMessage};
+use crate::godot::error_tab::{self, ErrorTab};
 use crate::godot::movie::Movie;
 use crate::util::{lock, process_runs};
 use serde_json::{Value, json};
@@ -270,6 +271,8 @@ pub struct Run {
     ended: Mutex<Option<Ended>>,
     /// The last lines the process wrote to stderr, which outlast the debugger connection.
     stderr_tail: Mutex<VecDeque<String>>,
+    /// What the game sent to its debugger as warnings and errors, grouped.
+    error_tab: Mutex<ErrorTab>,
     /// How many of the process's output pipes are still being read.
     pipes_open: AtomicU32,
     override_state: OverrideState,
@@ -347,6 +350,7 @@ impl GameHub {
             held: AtomicBool::new(held),
             ended: Mutex::new(None),
             stderr_tail: Mutex::new(VecDeque::new()),
+            error_tab: Mutex::new(ErrorTab::default()),
             pipes_open: AtomicU32::new(0),
             override_state,
             restored: AtomicBool::new(false),
@@ -817,6 +821,12 @@ impl Run {
         json!({"lines": lines, "errors": errors})
     }
 
+    /// The warnings and errors this game sent to its debugger, as the editor's Debugger > Errors
+    /// tab would list them; with `groups` the grouped list, else the counts.
+    pub fn debugger_errors(&self, level: &str, groups: bool) -> Value {
+        lock(&self.error_tab).report(level, groups)
+    }
+
     pub fn page_logs(&self, since: u64, level: &str) -> Value {
         let logs = lock(&self.logs);
         let lines: Vec<Value> = logs
@@ -1052,47 +1062,13 @@ fn ingest(run: &Run, message: &GameMessage) {
             }
         }
         "error" => {
-            if let Some((level, text, stack)) = parse_error(&message.data) {
-                run.push_line(&level, &text, stack);
+            if let Some(error) = error_tab::parse(&message.data) {
+                run.push_line(error.level(), &error.text, error.stack.clone());
+                lock(&run.error_tab).push(error);
             }
         }
         _ => {}
     }
-}
-
-fn parse_error(data: &[Value]) -> Option<(String, String, Vec<String>)> {
-    if data.len() < 11 {
-        return None;
-    }
-    let file = data.get(4)?.as_str().unwrap_or("");
-    let function = data.get(5)?.as_str().unwrap_or("");
-    let line = data.get(6)?.as_i64().unwrap_or(0);
-    let error = data.get(7).and_then(Value::as_str).unwrap_or("");
-    let detail = data.get(8).and_then(Value::as_str).unwrap_or("");
-    let warning = data.get(9).and_then(Value::as_bool).unwrap_or(false);
-    let stack_size = data.get(10).and_then(Value::as_i64).unwrap_or(0) / 3;
-    let mut stack = Vec::new();
-    for index in 0..stack_size {
-        let base = 11 + (index as usize) * 3;
-        if base + 2 >= data.len() {
-            break;
-        }
-        stack.push(format!(
-            "{}:{} in {}()",
-            data[base].as_str().unwrap_or(""),
-            data[base + 2].as_i64().unwrap_or(0),
-            data[base + 1].as_str().unwrap_or("")
-        ));
-    }
-    if stack.is_empty() && !file.is_empty() {
-        stack.push(format!("{file}:{line} in {function}()"));
-    }
-    let text = if !error.is_empty() { error } else { detail };
-    Some((
-        if warning { "warning" } else { "error" }.into(),
-        text.into(),
-        stack,
-    ))
 }
 
 /// Keeps at most `MAX_LINE_CHARS` characters of a line and marks a line that lost its end.

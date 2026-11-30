@@ -84,6 +84,7 @@ const PARAM_TYPES: Dictionary = {
     "stop_project": {},
     "get_run_status": {},
     "game_status": {},
+    "game_errors": {"level": TYPE_STRING, "groups": TYPE_BOOL},
     "get_scene_tree": {"scene_path": TYPE_STRING},
     "add_node": {"parent_node_path": TYPE_STRING, "node_type": TYPE_STRING, "scene": TYPE_STRING, "node_name": TYPE_STRING, "properties": TYPE_DICTIONARY, "make_editable": TYPE_BOOL},
     "remove_node": {"node_path": TYPE_STRING},
@@ -582,6 +583,8 @@ func dispatch_command(peer: WebSocketPeer, cmd_id: String, cmd_type: String, par
             game_send(peer, cmd_id, params)
         "game_status":
             game_status(peer, cmd_id)
+        "game_errors":
+            game_errors(peer, cmd_id, params)
         "close_editor":
             close_editor(peer, cmd_id, params)
         "import_params":
@@ -2979,6 +2982,18 @@ func game_status(peer: WebSocketPeer, cmd_id: String) -> void:
         send_success(peer, cmd_id, {"sessions": []})
         return
     send_success(peer, cmd_id, game_relay.call("status"))
+
+## What the game that started last sent to the editor's debugger as warnings and errors, grouped:
+## the list Debugger > Errors shows. It is kept after that game stops, until the next one starts.
+func game_errors(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void:
+    if game_relay == null or not game_relay.has_method("errors"):
+        send_error(peer, cmd_id, "The game relay is not active. Update the Godot MCP addon and restart the editor.")
+        return
+    var level := str(params.get("level", "all"))
+    if level not in ["all", "warning", "error"]:
+        send_error(peer, cmd_id, "level must be all, warning or error")
+        return
+    send_success(peer, cmd_id, game_relay.call("errors", level, params.get("groups", true) == true))
 
 func broadcast_event(event_name: String, data: Dictionary) -> void:
     var payload := JSON.stringify({"type": "event", "event": event_name, "data": data})
