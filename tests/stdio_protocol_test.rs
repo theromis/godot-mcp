@@ -909,3 +909,36 @@ async fn a_headless_import_waits_for_the_script_runs_in_its_project() {
     // Another project's import does not wait.
     assert!(at(73) < Duration::from_millis(1500), "{:?}", at(73));
 }
+
+/// An addon older than remove and value_text (bridge protocol 1, which lists no parameters)
+/// ignores them and answers that the missing value has no type. The frog-world case: the
+/// answer says the addon must be updated, instead of passing on that error.
+#[tokio::test]
+async fn removing_a_setting_through_an_addon_without_remove_asks_to_update_it() {
+    let bridge = MockBridge::start(|command| match command["type"].as_str() {
+        Some("get_version") => Reply::Ok(json!({"version_string": "4.8-beta1"})),
+        Some("set_project_setting") => {
+            Reply::Err("value must be a string, number, boolean, array or object".into())
+        }
+        // The addon of 0.14.1 did report its project.
+        Some("get_project_info") => Reply::Ok(json!({"project_dir": "/tmp/frog-world"})),
+        _ => Reply::Ok(json!({})),
+    })
+    .await;
+    let mut session = Session::start(bridge.port, &no_godot()).await;
+
+    for args in [
+        json!({"key": "rendering/renderer/rendering_method.mobile", "remove": true}),
+        json!({"key": "rendering/renderer/rendering_method.mobile", "remove": true, "replace_type": false}),
+        json!({"key": "shader_globals/frog_push", "value_text": "Vector4(0, 0, 0, 0)"}),
+    ] {
+        let reply = session
+            .call_tool("godot_set_project_setting", args.clone(), FAST)
+            .await;
+        assert!(is_tool_error(&reply), "{args}: {reply}");
+        let text = common::tool_text(&reply);
+        assert!(text.contains("older than this server"), "{args}: {text}");
+        assert!(text.contains("godot_update_addon"), "{args}: {text}");
+        assert!(!text.contains("value must be"), "{args}: {text}");
+    }
+}

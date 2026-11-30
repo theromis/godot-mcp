@@ -533,8 +533,31 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
                 SettingChange::Remove => remove_setting_on_disk(&file, key),
             }
         }
+        Err(error) if ignored_by_old_addon(&change, &error) => ToolResult::error(
+            format!(
+                "The editor's addon is older than this server: it ignores {} and changed nothing",
+                match change {
+                    SettingChange::Remove => "remove",
+                    _ => "value_text",
+                }
+            ),
+            &[
+                "Update the addon with godot_update_addon (restart_editor: true while the editor has the project open), then repeat the call",
+                "Or close the editor and repeat the call to change project.godot directly",
+            ],
+        ),
         Err(error) => super::bridge_error_result(&error),
     }
+}
+
+/// An addon older than `remove` and `value_text` (bridge protocol 1 lists no parameters, so
+/// the server sends them) ignores them and refuses the missing value with this text. The addon
+/// that has them never answers it without a value.
+fn ignored_by_old_addon(change: &SettingChange<'_>, error: &McpError) -> bool {
+    !matches!(change, SettingChange::Value(_))
+        && error
+            .to_string()
+            .contains("value must be a string, number, boolean, array or object")
 }
 
 async fn get_settings(tools: &ToolManager, args: &Value) -> ToolResult {

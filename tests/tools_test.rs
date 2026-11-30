@@ -8524,6 +8524,31 @@ async fn project_setting_without_an_editor_removes_a_setting() {
     );
 }
 
+/// The frog-world case: a feature override (`name.mobile`) is removed on its own; the setting
+/// it overrides and the other overrides stay.
+#[tokio::test]
+async fn project_setting_without_an_editor_removes_a_feature_override() {
+    let project = project_dir();
+    let project_file = project.path().join("project.godot");
+    let renderer = "\n[rendering]\n\nrenderer/rendering_method=\"forward_plus\"\nrenderer/rendering_method.mobile=\"gl_compatibility\"\nrenderer/rendering_method.web=\"gl_compatibility\"\n";
+    std::fs::write(&project_file, format!("{FROG_PROJECT}{renderer}")).expect("project.godot");
+
+    let removed = call(
+        "godot_set_project_setting",
+        json!({"key": "rendering/renderer/rendering_method.mobile", "remove": true,
+               "replace_type": false, "project_path": project.path()}),
+    )
+    .await;
+    assert!(!removed.is_error, "{}", text(&removed));
+    assert!(text(&removed).contains("Removed"), "{}", text(&removed));
+    assert_eq!(
+        std::fs::read_to_string(&project_file).expect("project.godot"),
+        format!(
+            "{FROG_PROJECT}\n[rendering]\n\nrenderer/rendering_method=\"forward_plus\"\nrenderer/rendering_method.web=\"gl_compatibility\"\n"
+        )
+    );
+}
+
 #[tokio::test]
 async fn project_setting_takes_exactly_one_of_value_value_text_and_remove() {
     let project = project_dir();
