@@ -8524,6 +8524,172 @@ async fn project_setting_without_an_editor_removes_a_setting() {
     );
 }
 
+/// The frog-world case: a feature override (`name.mobile`) is removed on its own; the setting
+/// it overrides and the other overrides stay.
+#[tokio::test]
+async fn project_setting_without_an_editor_removes_a_feature_override() {
+    let project = project_dir();
+    let project_file = project.path().join("project.godot");
+    let renderer = "\n[rendering]\n\nrenderer/rendering_method=\"forward_plus\"\nrenderer/rendering_method.mobile=\"gl_compatibility\"\nrenderer/rendering_method.web=\"gl_compatibility\"\n";
+    std::fs::write(&project_file, format!("{FROG_PROJECT}{renderer}")).expect("project.godot");
+
+    let removed = call(
+        "godot_set_project_setting",
+        json!({"key": "rendering/renderer/rendering_method.mobile", "remove": true,
+               "replace_type": false, "project_path": project.path()}),
+    )
+    .await;
+    assert!(!removed.is_error, "{}", text(&removed));
+    assert!(text(&removed).contains("Removed"), "{}", text(&removed));
+    assert_eq!(
+        std::fs::read_to_string(&project_file).expect("project.godot"),
+        format!(
+            "{FROG_PROJECT}\n[rendering]\n\nrenderer/rendering_method=\"forward_plus\"\nrenderer/rendering_method.web=\"gl_compatibility\"\n"
+        )
+    );
+}
+
+/// A manager whose bridge is on `port` and whose "Godot" sleeps for 8 seconds, like an editor
+/// that is still starting.
+fn manager_with_starting_editor(
+    project: &Path,
+    port: u16,
+    engine: &Path,
+    wait: std::time::Duration,
+) -> Arc<ToolManager> {
+    Arc::new(
+        ToolManager::new(
+            BridgeClient::new(port),
+            CliRunner::new(common::sleeping_godot(engine)),
+        )
+        .with_working_dir(project.to_path_buf())
+        .with_editor_connect_wait(wait),
+    )
+}
+
+/// The frog-world race: right after godot_update_addon restart_editor: true the editor this
+/// server launched runs but is not connected yet. A setting written to project.godot then is
+/// saved over by the editor, so the call waits for it and goes through it.
+#[tokio::test]
+async fn project_setting_waits_for_a_launched_editor_that_is_still_connecting() {
+    let project = project_dir();
+    let project_file = project.path().join("project.godot");
+    let stored = format!(
+        "{FROG_PROJECT}\n[rendering]\n\nrenderer/rendering_method.mobile=\"gl_compatibility\"\n"
+    );
+    std::fs::write(&project_file, &stored).expect("project.godot");
+    let engine = tempfile::tempdir().expect("engine dir");
+    let port = free_port();
+    let manager = manager_with_starting_editor(
+        project.path(),
+        port,
+        engine.path(),
+        std::time::Duration::from_secs(6),
+    );
+    let launched = manager
+        .clone()
+        .call_tool(
+            "godot_launch_editor",
+            json!({"project_path": project.path()}),
+        )
+        .await;
+    assert!(!launched.is_error, "{}", text(&launched));
+
+    let dir = project.path().display().to_string();
+    let bridge_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        common::MockBridge::start_on(port, move |command| {
+            match command["type"].as_str().unwrap_or_default() {
+                "get_project_info" => common::Reply::Ok(json!({"project_dir": dir})),
+                "set_project_setting" => common::Reply::Ok(json!({
+                    "key": command["params"]["key"], "removed": true, "previous": "gl_compatibility"
+                })),
+                _ => common::Reply::Ok(json!({})),
+            }
+        })
+        .await
+    });
+
+    let removed = manager
+        .clone()
+        .call_tool(
+            "godot_set_project_setting",
+            json!({"key": "rendering/renderer/rendering_method.mobile", "remove": true}),
+        )
+        .await;
+    let bridge = bridge_task.await.expect("bridge");
+    assert!(!removed.is_error, "{}", text(&removed));
+    assert!(
+        text(&removed).contains("\"removed\": true"),
+        "{}",
+        text(&removed)
+    );
+    let sent: Vec<Value> = bridge
+        .received()
+        .into_iter()
+        .filter(|command| command["type"] == "set_project_setting")
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["params"]["remove"], true, "{sent:?}");
+    // The editor removes it; the server did not write the file behind its back.
+    assert_eq!(
+        std::fs::read_to_string(&project_file).expect("project.godot"),
+        stored
+    );
+}
+
+/// A launched editor that does not connect in time: nothing is written, since the editor would
+/// save its own settings over the file.
+#[tokio::test]
+async fn project_setting_refuses_to_write_under_a_launched_editor_that_does_not_connect() {
+    let project = project_dir();
+    let project_file = project.path().join("project.godot");
+    let stored = format!(
+        "{FROG_PROJECT}\n[rendering]\n\nrenderer/rendering_method.mobile=\"gl_compatibility\"\n"
+    );
+    std::fs::write(&project_file, &stored).expect("project.godot");
+    let engine = tempfile::tempdir().expect("engine dir");
+    let manager = manager_with_starting_editor(
+        project.path(),
+        free_port(),
+        engine.path(),
+        std::time::Duration::from_millis(800),
+    );
+    let launched = manager
+        .clone()
+        .call_tool(
+            "godot_launch_editor",
+            json!({"project_path": project.path()}),
+        )
+        .await;
+    assert!(!launched.is_error, "{}", text(&launched));
+
+    for args in [
+        json!({"key": "rendering/renderer/rendering_method.mobile", "remove": true}),
+        json!({"key": "application/config/name", "value": "Toad"}),
+    ] {
+        let result = manager
+            .clone()
+            .call_tool("godot_set_project_setting", args.clone())
+            .await;
+        assert!(result.is_error, "{args}: {}", text(&result));
+        assert!(
+            text(&result).contains("not connected"),
+            "{args}: {}",
+            text(&result)
+        );
+        assert!(
+            text(&result).contains("repeat the call"),
+            "{args}: {}",
+            text(&result)
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&project_file).expect("project.godot"),
+        stored
+    );
+}
+
 #[tokio::test]
 async fn project_setting_takes_exactly_one_of_value_value_text_and_remove() {
     let project = project_dir();

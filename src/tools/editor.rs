@@ -15,6 +15,21 @@ use tokio::process::Child;
 
 const DEFAULT_WAIT_SECONDS: u64 = 30;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a call waits for a launched editor to connect (see `wait_for_launched_editor`):
+/// an editor reopened after an addon update may import for a while first.
+pub(super) const EDITOR_CONNECT_WAIT: Duration = Duration::from_secs(30);
+const CONNECT_POLL: Duration = Duration::from_millis(250);
+
+/// What a call that would write project files found about an editor this server launched for
+/// the project.
+pub(super) enum LaunchedEditorState {
+    /// None runs (none was launched, or it exited): the files may be written.
+    NotRunning,
+    /// It is connected to the bridge with the project open: send the call to it.
+    Connected { project_dir: String },
+    /// It runs but did not connect in time; it would save its own copy over the files.
+    NotConnected { pid: u32 },
+}
 
 /// An editor started by `godot_launch_editor`, kept so its exit can be seen and, without a
 /// bridge, so it can be stopped.
@@ -76,6 +91,37 @@ impl LaunchedEditors {
 }
 
 impl ToolManager {
+    /// Waits for an editor this server launched for `project` that is not connected to the
+    /// bridge yet, such as one `godot_update_addon` just reopened. Writing `project.godot`
+    /// meanwhile is undone when that editor saves its settings, so a caller that found no
+    /// editor asks here before it writes the file.
+    pub(super) async fn wait_for_launched_editor(&self, project: &Path) -> LaunchedEditorState {
+        if self.editors.running_for(project).is_none() {
+            return LaunchedEditorState::NotRunning;
+        }
+        let deadline = Instant::now() + self.editor_connect_wait;
+        loop {
+            if let Ok(info) = self
+                .bridge
+                .send_command("get_project_info", json!({}))
+                .await
+                && let Some(dir) = info.get("project_dir").and_then(Value::as_str)
+                && same_directory(project, Path::new(dir))
+            {
+                return LaunchedEditorState::Connected {
+                    project_dir: dir.to_string(),
+                };
+            }
+            let Some(pid) = self.editors.running_for(project) else {
+                return LaunchedEditorState::NotRunning;
+            };
+            if Instant::now() >= deadline {
+                return LaunchedEditorState::NotConnected { pid };
+            }
+            tokio::time::sleep(CONNECT_POLL).await;
+        }
+    }
+
     pub(super) async fn handle_close_editor(&self, args: Value) -> ToolResult {
         let discard = args
             .get("discard")

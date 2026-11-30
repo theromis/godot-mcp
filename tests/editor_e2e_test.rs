@@ -2035,6 +2035,32 @@ async fn project_settings_take_a_value_text_and_remove_like_the_file_fallback() 
         .await
         .expect("remove again");
     assert_eq!(again["removed"], false, "{again}");
+
+    // A feature override (the frog-world case) goes on its own; the setting it overrides stays.
+    let mobile = "rendering/renderer/rendering_method.mobile";
+    bridge
+        .send_command(
+            "set_project_setting",
+            json!({"key": mobile, "value": "gl_compatibility"}),
+        )
+        .await
+        .expect("an override");
+    let written = std::fs::read_to_string(&project_file).expect("project.godot");
+    assert!(
+        written.contains("\nrenderer/rendering_method.mobile=\"gl_compatibility\"\n"),
+        "{written}"
+    );
+    let removed = bridge
+        .send_command(
+            "set_project_setting",
+            json!({"key": mobile, "remove": true, "replace_type": false}),
+        )
+        .await
+        .expect("the override removed");
+    assert_eq!(removed["removed"], true, "{removed}");
+    assert_eq!(removed["previous"], "gl_compatibility", "{removed}");
+    let written = std::fs::read_to_string(&project_file).expect("project.godot");
+    assert!(!written.contains("rendering_method.mobile"), "{written}");
 }
 
 fn tool_text(result: &godot_mcp::protocol::ToolResult) -> String {

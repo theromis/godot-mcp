@@ -3,6 +3,7 @@
 //! The editor path goes through the bridge and is undoable. With no editor, creating
 //! a scene, a resource or a project setting falls back to writing the file.
 
+use super::editor::LaunchedEditorState;
 use super::shaders::{random_uid, uid_text};
 use super::{EditorChoice, ToolManager, str_arg};
 use crate::bridge_protocol::for_editor;
@@ -61,7 +62,7 @@ pub fn catalog() -> Vec<Tool> {
         ).read_only(),
         tool(
             "godot_set_project_setting",
-            "Sets and saves one project setting, or removes it (editor when connected, else project.godot). Pass exactly one of value, value_text, remove: true. value must have the setting's type (stored, else engine-defined, else value's): objects become Dictionaries, arrays Arrays, whole numbers int, nested values keep their JSON type (use value_text for a nested Vector4 or Color); other types take a string (an HTML color, or project.godot text). A feature override (name.mobile) has the type of name; importer_defaults/<importer> takes a Dictionary of import options. value_text is project.godot text (built-in types only, e.g. a shader_globals Dictionary with a Vector4). A type mismatch is refused unless replace_type is true for a setting the engine does not define. remove: true deletes it (engine settings return to default). input/... actions: godot_edit_input_action.",
+            "Sets and saves one project setting, or removes it (editor when connected, else project.godot; an editor this server launched for the project is waited for up to 30 s, never written behind). Pass exactly one of value, value_text, remove: true. value must have the setting's type (stored, else engine-defined, else value's): objects become Dictionaries, arrays Arrays, whole numbers int, nested values keep their JSON type (use value_text for a nested Vector4 or Color); other types take a string (an HTML color, or project.godot text). A feature override (name.mobile) has the type of name; importer_defaults/<importer> takes a Dictionary of import options. value_text is project.godot text (built-in types only, e.g. a shader_globals Dictionary with a Vector4). A type mismatch is refused unless replace_type is true for a setting the engine does not define. remove: true deletes it (engine settings return to default). input/... actions: godot_edit_input_action.",
             json!({
                 "key": s("For example application/config/name."),
                 "value": {"description": "String, number, boolean, array or object."},
@@ -522,6 +523,39 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
                 Ok(path) => path,
                 Err(result) => return result,
             };
+            match tools.wait_for_launched_editor(&project).await {
+                LaunchedEditorState::NotRunning => {}
+                LaunchedEditorState::Connected { project_dir } => {
+                    return match tools
+                        .bridge
+                        .send_command("set_project_setting", for_editor(args, &[]))
+                        .await
+                    {
+                        Ok(value) => editor_answer(
+                            &EditorChoice::Editor {
+                                project_dir: Some(project_dir),
+                            },
+                            value,
+                        ),
+                        Err(error) if ignored_by_old_addon(&change, &error) => {
+                            old_addon_ignored(&change)
+                        }
+                        Err(error) => super::bridge_error_result(&error),
+                    };
+                }
+                LaunchedEditorState::NotConnected { pid } => {
+                    return ToolResult::error(
+                        format!(
+                            "The editor this server launched for '{}' (PID {pid}) runs but is not connected to the bridge yet, so '{key}' was not changed: written to project.godot now, it would be saved over by that editor",
+                            project.display()
+                        ),
+                        &[
+                            "Wait until the editor has finished opening the project (godot_get_project_info answers), then repeat the call",
+                            "Or close the editor with godot_close_editor and repeat the call to change project.godot directly",
+                        ],
+                    );
+                }
+            }
             let file = project.join("project.godot");
             match change {
                 SettingChange::Value(value) => {
@@ -533,8 +567,36 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
                 SettingChange::Remove => remove_setting_on_disk(&file, key),
             }
         }
+        Err(error) if ignored_by_old_addon(&change, &error) => old_addon_ignored(&change),
         Err(error) => super::bridge_error_result(&error),
     }
+}
+
+/// The answer for a `remove` or `value_text` call that an old addon ignored.
+fn old_addon_ignored(change: &SettingChange<'_>) -> ToolResult {
+    ToolResult::error(
+        format!(
+            "The editor's addon is older than this server: it ignores {} and changed nothing",
+            match change {
+                SettingChange::Remove => "remove",
+                _ => "value_text",
+            }
+        ),
+        &[
+            "Update the addon with godot_update_addon (restart_editor: true while the editor has the project open), then repeat the call",
+            "Or close the editor and repeat the call to change project.godot directly",
+        ],
+    )
+}
+
+/// An addon older than `remove` and `value_text` (bridge protocol 1 lists no parameters, so
+/// the server sends them) ignores them and refuses the missing value with this text. The addon
+/// that has them never answers it without a value.
+fn ignored_by_old_addon(change: &SettingChange<'_>, error: &McpError) -> bool {
+    !matches!(change, SettingChange::Value(_))
+        && error
+            .to_string()
+            .contains("value must be a string, number, boolean, array or object")
 }
 
 async fn get_settings(tools: &ToolManager, args: &Value) -> ToolResult {
