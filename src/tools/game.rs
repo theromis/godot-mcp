@@ -19,6 +19,7 @@ mod screenshot;
 mod script;
 mod session;
 
+use crate::bridge_protocol::UNKNOWN_COMMAND;
 use crate::error::McpError;
 use crate::protocol::ToolResult;
 pub use catalog::catalog;
@@ -127,24 +128,20 @@ async fn wait(tools: &ToolManager, args: &Value) -> ToolResult {
 }
 
 async fn output(tools: &ToolManager, args: &Value) -> ToolResult {
+    let run_id = str_arg(args, "run_id");
+    let level = level_of(args);
+    // The grouped list comes with the first page; later pages carry its counts only.
+    let groups = since_of(args) == 0;
     // The in-game logger copies the scene stamp when the line is written. Prefer it so an
     // old error keeps the script hash from that moment, not the file now on disk.
     let runtime_failure = match tools
-        .runtime_call(
-            str_arg(args, "run_id"),
-            "rt.output",
-            params_without_run(args),
-        )
+        .runtime_call(run_id, "rt.output", params_without_run(args))
         .await
     {
         Ok(mut value) => {
             // Keep the process identity the debugger buffer already reported. The lines
             // themselves stay the logger's, each stamped when it was written.
-            if let Ok(buffered) =
-                tools
-                    .games
-                    .logs(str_arg(args, "run_id"), since_of(args), level_of(args))
-            {
+            if let Ok(buffered) = tools.games.logs(run_id, since_of(args), level) {
                 if let Some(run_id) = buffered.get("run_id") {
                     value["run_id"] = run_id.clone();
                 }
@@ -152,13 +149,14 @@ async fn output(tools: &ToolManager, args: &Value) -> ToolResult {
                     value["running"] = running.clone();
                 }
             }
+            add_debugger_errors(tools, run_id, &mut value, level, groups).await;
             return ToolResult::text(serde_json::to_string_pretty(&value).unwrap_or_default());
         }
         Err(error) => error,
     };
     match tools
         .games
-        .logs_or_last_ended(str_arg(args, "run_id"), since_of(args), level_of(args))
+        .logs_or_last_ended(run_id, since_of(args), level)
     {
         Ok(mut value) => {
             if let Some(lines) = value.get_mut("lines").and_then(Value::as_array_mut) {
@@ -179,12 +177,13 @@ async fn output(tools: &ToolManager, args: &Value) -> ToolResult {
                     );
                 }
             }
+            add_debugger_errors(tools, run_id, &mut value, level, groups).await;
             ToolResult::text(serde_json::to_string_pretty(&value).unwrap_or_default())
         }
         // Asking what a run printed when none runs and no editor is connected is not a failure
         // of the question (TL-11).
         Err(_) if matches!(runtime_failure, McpError::BridgeUnavailable(_)) => {
-            if str_arg(args, "run_id").is_none() {
+            if run_id.is_none() {
                 return ToolResult::text(
                     json!({
                         "running": false,
@@ -196,7 +195,76 @@ async fn output(tools: &ToolManager, args: &Value) -> ToolResult {
             }
             runtime_error(&runtime_failure)
         }
-        Err(_) => runtime_error(&runtime_failure),
+        Err(_) => {
+            // The editor keeps what its last game sent to the debugger after that game ended:
+            // what a game reported is what explains its end.
+            if matches!(run_id, None | Some("editor"))
+                && let Some(kept) = editor_debugger_errors(tools, level, groups).await
+                && kept.get("session").and_then(Value::as_i64).unwrap_or(-1) >= 0
+            {
+                return ToolResult::text(
+                    serde_json::to_string_pretty(&json!({
+                        "run_id": "editor",
+                        "running": false,
+                        "lines": [],
+                        "debugger_errors": kept,
+                        "message": "The editor's game is not running. debugger_errors is what its last game sent to the editor's debugger (Debugger > Errors); its printed lines are gone.",
+                    }))
+                    .unwrap_or_default(),
+                );
+            }
+            runtime_error(&runtime_failure)
+        }
+    }
+}
+
+/// Adds `debugger_errors`, the warnings and errors the game sent to its debugger, as the
+/// editor's Debugger > Errors tab lists them: a process run's from this server's debugger
+/// connection, the editor game's from the editor. The in-game logger cannot see them all: it
+/// starts with the runtime, after the engine and the scripts before it loaded, and the GDScript
+/// analyzer's warnings go to the debugger only.
+async fn add_debugger_errors(
+    tools: &ToolManager,
+    run_id: Option<&str>,
+    value: &mut Value,
+    level: &str,
+    groups: bool,
+) {
+    let answered = value
+        .get("run_id")
+        .and_then(Value::as_str)
+        .filter(|id| *id != "editor")
+        .map(str::to_string);
+    if let Some(id) = answered
+        && let Ok(Some(run)) = tools.games.select(Some(&id))
+    {
+        value["debugger_errors"] = run.debugger_errors(level, groups);
+        return;
+    }
+    if !matches!(run_id, None | Some("editor")) {
+        return;
+    }
+    if let Some(kept) = editor_debugger_errors(tools, level, groups).await {
+        value["debugger_errors"] = kept;
+    }
+}
+
+/// What the editor kept of its last game's debugger warnings and errors, or why it has none.
+/// `None` when no editor is connected.
+async fn editor_debugger_errors(tools: &ToolManager, level: &str, groups: bool) -> Option<Value> {
+    match tools
+        .bridge
+        .send_command("game_errors", json!({"level": level, "groups": groups}))
+        .await
+    {
+        Ok(kept) => Some(kept),
+        Err(McpError::BridgeUnavailable(_)) => None,
+        Err(error) if error.to_string().contains(UNKNOWN_COMMAND) => Some(json!({
+            "unavailable": "The editor's addon is older than this server and does not keep what the game sends to the editor's debugger (Debugger > Errors). Update it with godot_update_addon (restart_editor: true), then run the game again.",
+        })),
+        Err(error) => Some(json!({
+            "unavailable": format!("The editor did not list its debugger's warnings and errors: {error}. Read them in the editor's Debugger > Errors tab, or run the game with godot_run_project mode \"process\"."),
+        })),
     }
 }
 

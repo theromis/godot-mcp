@@ -7,6 +7,7 @@ mod binary_resource;
 pub mod class_cache;
 mod debug_ctl;
 mod debug_session;
+pub mod error_tab;
 mod imports;
 pub mod json_text;
 pub mod movie;

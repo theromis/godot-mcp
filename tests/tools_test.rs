@@ -8877,3 +8877,55 @@ fn the_wait_tool_offers_game_seconds_next_to_frames() {
     assert_eq!(seconds["type"], "number", "{seconds}");
     assert_eq!(seconds["maximum"], 60, "{seconds}");
 }
+
+/// The editor keeps what its last game sent to the debugger (Debugger > Errors) after that game
+/// ended, and godot_run_output answers it then instead of saying nothing runs.
+#[tokio::test]
+async fn run_output_answers_the_editors_kept_debugger_errors_after_its_game_ended() {
+    let bridge = common::MockBridge::start(|command: &Value| {
+        match command["type"].as_str().unwrap_or_default() {
+            "game_status" => common::Reply::Ok(json!({"sessions": []})),
+            "get_run_status" => common::Reply::Ok(json!({"running": false})),
+            "game_errors" => {
+                assert_eq!(command["params"]["level"], "warning", "{command}");
+                assert_eq!(command["params"]["groups"], true, "{command}");
+                common::Reply::Ok(json!({
+                    "session": 0,
+                    "running": false,
+                    "error_count": 0,
+                    "warning_count": 468,
+                    "group_count": 1,
+                    "groups": [{"level": "warning", "text": "UNUSED_VARIABLE: x", "file": "res://a.gd", "line": 3, "count": 468}],
+                }))
+            }
+            other => common::Reply::Err(format!("unexpected {other}")),
+        }
+    })
+    .await;
+    let cwd = tempfile::tempdir().expect("cwd");
+    let manager = Arc::new(
+        ToolManager::new(
+            BridgeClient::new(bridge.port),
+            CliRunner::new(PathBuf::from("unused-godot")),
+        )
+        .with_working_dir(cwd.path().to_path_buf()),
+    );
+    let output = manager
+        .clone()
+        .call_tool("godot_run_output", json!({"level": "warning"}))
+        .await;
+    assert!(!output.is_error, "{}", text(&output));
+    let answer: Value = serde_json::from_str(&text(&output)).expect("json");
+    assert_eq!(answer["running"], false, "{answer}");
+    assert_eq!(answer["debugger_errors"]["warning_count"], 468, "{answer}");
+    assert_eq!(
+        answer["debugger_errors"]["groups"][0]["count"], 468,
+        "{answer}"
+    );
+    assert!(
+        answer["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Debugger > Errors")),
+        "{answer}"
+    );
+}

@@ -9647,3 +9647,145 @@ async fn a_wait_in_game_seconds_follows_the_game_clock() {
     let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
     assert!(!stopped.is_error, "{}", text_of(&stopped));
 }
+
+/// A project whose first autoload warns and errs before the MCP runtime starts, and whose scene
+/// script has analyzer warnings and an engine error repeated on one line.
+fn debugger_errors_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("project");
+    let root = dir.path();
+    std::fs::write(
+        root.join("project.godot"),
+        "config_version=5\n\n[application]\n\nconfig/name=\"ErrorsProbe\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=PackedStringArray(\"4.5\")\n\n[autoload]\n\nEarly=\"*res://early.gd\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("early.gd"),
+        "extends Node\n\nfunc _enter_tree() -> void:\n    push_warning(\"mcp-early-warning\")\n    get_node(\"mcp_early_missing\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.gd"),
+        "extends Node\n\nfunc _ready() -> void:\n    var mcp_unused_local := 3\n    for index in 3:\n        get_node(\"mcp_missing_%d\" % 0)\n    print(\"mcp-errors-ready\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("main.tscn"),
+        "[gd_scene format=3]\n\n[ext_resource type=\"Script\" path=\"res://main.gd\" id=\"1\"]\n\n[node name=\"Main\" type=\"Node\"]\nscript = ExtResource(\"1\")\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn group_with<'a>(errors: &'a Value, needle: &str) -> Option<&'a Value> {
+    errors["groups"].as_array()?.iter().find(|group| {
+        group["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(needle))
+    })
+}
+
+/// The editor's Debugger > Errors tab lists what the game sent to its debugger, and the in-game
+/// logger cannot see all of it: warnings from before the runtime started, and the GDScript
+/// analyzer's warnings, which go to the debugger only. `debugger_errors` lists them, grouped.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn run_output_lists_what_the_debugger_errors_tab_counts() {
+    let _ = IGNORE;
+    let project = debugger_errors_project();
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({"project_path": project.path(), "mode": "process", "headless": true}),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+    let waited = call(
+        &tools,
+        "godot_game_wait",
+        json!({"run_id": run_id, "frames": 5}),
+    )
+    .await;
+    assert!(!waited.is_error, "{}", text_of(&waited));
+
+    let output = call(
+        &tools,
+        "godot_run_output",
+        json!({"run_id": run_id, "level": "warning"}),
+    )
+    .await;
+    assert!(!output.is_error, "{}", text_of(&output));
+    let body = json_of(&output);
+    let errors = &body["debugger_errors"];
+    let unused = group_with(errors, "UNUSED_VARIABLE").unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(unused["level"], "warning", "{body}");
+    assert_eq!(unused["file"], "res://main.gd", "{body}");
+    assert_eq!(unused["line"], 4, "{body}");
+    assert!(
+        unused["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("mcp_unused_local")),
+        "{body}"
+    );
+    let early = group_with(errors, "mcp-early-warning").unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(early["level"], "warning", "{body}");
+    assert!(
+        group_with(errors, "mcp_early_missing").is_some_and(|group| group["level"] == "error"),
+        "an engine error from before the runtime started is listed: {body}"
+    );
+    let repeated = group_with(errors, "mcp_missing_0").unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(
+        repeated["count"], 3,
+        "identical errors are one group: {body}"
+    );
+    assert!(
+        repeated["stack"]
+            .as_array()
+            .is_some_and(|stack| stack.iter().any(|frame| frame
+                .as_str()
+                .is_some_and(|frame| frame.starts_with("res://main.gd:6")))),
+        "{body}"
+    );
+    assert!(errors["warning_count"].as_u64().unwrap_or(0) >= 2, "{body}");
+    assert!(errors["error_count"].as_u64().unwrap_or(0) >= 4, "{body}");
+
+    let only_errors = call(
+        &tools,
+        "godot_run_output",
+        json!({"run_id": run_id, "level": "error"}),
+    )
+    .await;
+    let only = json_of(&only_errors);
+    let groups = only["debugger_errors"]["groups"]
+        .as_array()
+        .expect("groups");
+    assert!(!groups.is_empty(), "{only}");
+    assert!(
+        groups.iter().all(|group| group["level"] == "error"),
+        "{only}"
+    );
+
+    let later = call(
+        &tools,
+        "godot_run_output",
+        json!({"run_id": run_id, "since": 1}),
+    )
+    .await;
+    let later = json_of(&later);
+    assert!(later["debugger_errors"]["groups"].is_null(), "{later}");
+    assert_eq!(
+        later["debugger_errors"]["warning_count"], errors["warning_count"],
+        "{later}"
+    );
+
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+    // What the run reported outlasts it.
+    let after = call(&tools, "godot_run_output", json!({})).await;
+    let after = json_of(&after);
+    assert!(
+        group_with(&after["debugger_errors"], "UNUSED_VARIABLE").is_some(),
+        "{after}"
+    );
+}

@@ -50,6 +50,16 @@ A named baseline is the returned image, so `roi` uses that image's pixels (`roi_
 {"frames": 180, "every": 1, "max_dimension": 480, "format": "png"}
 ```
 
+### Warnings and errors
+
+`godot_run_output` answers two lists. `lines` (with `error_count` and `warning_count`) is what the game's logger saw after the MCP runtime started: prints, `push_warning`, `push_error` and the engine errors raised meanwhile, each with its scene stamp. `debugger_errors` is the list the editor's Debugger > Errors tab counts, for the whole run: engine `WARNING:` and `ERROR:` lines (also the ones from before the runtime started, such as texture conversions while the first scene loads), script errors, and the GDScript analyzer's warnings (`UNUSED_VARIABLE`, `SHADOWED_VARIABLE` and the rest), which a game sends at script load to the debugger only, so no `Logger` ever sees them. Each entry of its `groups` has `level`, `text` (an analyzer warning is `NAME: message`), `file`, `line`, `function`, `stack` and `count`: identical warnings (same level, text, file and line) are kept once, so a warning repeated every frame is one entry with a large count. Its `error_count` and `warning_count` count every one. At most 200 groups come back, oldest first; `omitted_groups` says how many more match, and `ungrouped` how many different ones came after the first 2000. With `level` `error` only error groups are listed; the counts stay whole. With `since` above 0 it carries the counts only.
+
+A process run's list is what this server received on its debugger connection. Editor Play's is what the editor's debugger received; the editor keeps the last game's list after that game ends, until the next game starts, so `godot_run_output` still answers it once the game has stopped or crashed. Godot drops warnings and errors beyond `network/limits/debugger/max_errors_per_second` and `max_warnings_per_second`, as the editor's tab does.
+
+```json
+{"level": "warning"}
+```
+
 `user_args` on `godot_run_project` is only for `mode: "process"`. The server places them after `--`, so `--caustics` is a game flag and not a Godot option. `godot_get_run_status` lists them on the process run.
 
 ### Recording a video with Movie Maker

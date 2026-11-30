@@ -4751,6 +4751,101 @@ async fn editor_play_answers_the_project_adapter() {
     assert!(!stopped.is_error, "{}", tool_text(&stopped));
 }
 
+const EARLY_SCRIPT: &str =
+    "extends Node\n\nfunc _enter_tree() -> void:\n    push_warning(\"mcp-early-warning\")\n";
+
+const ERRORS_SCRIPT: &str = "extends Node\n\nfunc _ready() -> void:\n    var mcp_unused_local := 3\n    for index in 3:\n        get_node(\"mcp_missing_%d\" % 0)\n";
+
+const ERRORS_SCENE: &str = "[gd_scene format=3]\n\n[ext_resource type=\"Script\" path=\"res://errors.gd\" id=\"1\"]\n\n[node name=\"Errors\" type=\"Node\"]\nscript = ExtResource(\"1\")\n";
+
+fn group_with<'a>(errors: &'a Value, needle: &str) -> Option<&'a Value> {
+    errors["groups"].as_array()?.iter().find(|group| {
+        group["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(needle))
+    })
+}
+
+/// Editor Play: the warnings and errors the game sent to the editor's debugger (Debugger >
+/// Errors), analyzer warnings and warnings from before the runtime started included, come back
+/// grouped in debugger_errors, and stay readable after the game stopped.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn editor_play_output_lists_what_the_debugger_errors_tab_counts() {
+    use godot_mcp::cli_runner::CliRunner;
+    use godot_mcp::tools::ToolManager;
+    use std::sync::Arc;
+
+    if cfg!(target_os = "linux")
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        eprintln!("skipped: editor Play needs a display");
+        return;
+    }
+
+    let editor = start_editor_with(
+        None,
+        "",
+        &[
+            ("early.gd", EARLY_SCRIPT),
+            ("errors.gd", ERRORS_SCRIPT),
+            ("errors.tscn", ERRORS_SCENE),
+        ],
+        "\n[autoload]\n\nEarly=\"*res://early.gd\"\n",
+    )
+    .await;
+    let (godot, _) = godot_binaries();
+    let tools = Arc::new(
+        ToolManager::new(BridgeClient::new(editor.port), CliRunner::new(godot))
+            .with_working_dir(editor.project.clone()),
+    );
+    let started = Arc::clone(&tools)
+        .call_tool("godot_run_project", json!({"scene": "res://errors.tscn"}))
+        .await;
+    assert!(!started.is_error, "{}", tool_text(&started));
+    let waited = Arc::clone(&tools)
+        .call_tool("godot_game_wait", json!({"frames": 5}))
+        .await;
+    assert!(!waited.is_error, "{}", tool_text(&waited));
+
+    let output = Arc::clone(&tools)
+        .call_tool("godot_run_output", json!({"level": "warning"}))
+        .await;
+    assert!(!output.is_error, "{}", tool_text(&output));
+    let body: Value = serde_json::from_str(&tool_text(&output)).expect("output json");
+    let errors = &body["debugger_errors"];
+    let unused = group_with(errors, "UNUSED_VARIABLE").unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(unused["file"], "res://errors.gd", "{body}");
+    assert_eq!(unused["line"], 4, "{body}");
+    assert!(group_with(errors, "mcp-early-warning").is_some(), "{body}");
+    let repeated = group_with(errors, "mcp_missing_0").unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(repeated["level"], "error", "{body}");
+    assert_eq!(repeated["count"], 3, "{body}");
+    assert_eq!(errors["running"], true, "{body}");
+
+    let stopped = Arc::clone(&tools)
+        .call_tool("godot_stop_project", json!({}))
+        .await;
+    assert!(!stopped.is_error, "{}", tool_text(&stopped));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let kept = loop {
+        let after = Arc::clone(&tools)
+            .call_tool("godot_run_output", json!({}))
+            .await;
+        let after: Value = serde_json::from_str(&tool_text(&after)).unwrap_or(Value::Null);
+        if after["running"] == false || std::time::Instant::now() > deadline {
+            break after;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        group_with(&kept["debugger_errors"], "UNUSED_VARIABLE").is_some(),
+        "{kept}"
+    );
+    assert_eq!(kept["debugger_errors"]["running"], false, "{kept}");
+}
+
 const GLOW_SHADER: &str = "shader_type spatial;\n\nuniform float glow_amount = 0.5;\n";
 
 const SHARED_GLOW: &str = r#"[gd_resource type="ShaderMaterial" format=3]
