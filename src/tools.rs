@@ -63,6 +63,9 @@ pub struct ToolManager {
     loaded_addon: StdMutex<Option<(u64, addon_update::Loaded)>>,
     /// The folder outside the project that Movie Maker recordings may go to, set by the person.
     movie_dir: Option<PathBuf>,
+    /// How long a call that would write project.godot waits for an editor this server launched
+    /// for the project to connect, before it refuses to write behind it.
+    editor_connect_wait: std::time::Duration,
 }
 
 impl ToolManager {
@@ -79,7 +82,14 @@ impl ToolManager {
             gates: project_gate::ProjectGates::default(),
             loaded_addon: StdMutex::default(),
             movie_dir: None,
+            editor_connect_wait: editor::EDITOR_CONNECT_WAIT,
         }
+    }
+
+    /// Waits this long, instead of `EDITOR_CONNECT_WAIT`, for a launched editor to connect.
+    pub fn with_editor_connect_wait(mut self, wait: std::time::Duration) -> Self {
+        self.editor_connect_wait = wait;
+        self
     }
 
     /// Probes an already-running language server on `port` instead of `GODOT_MCP_LSP_PORT`.
