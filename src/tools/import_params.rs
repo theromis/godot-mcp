@@ -12,6 +12,11 @@
 //! Texture3D with the `3d_texture` importer. Godot replaces an importer name it does not have
 //! with the file type's default one, so the name is checked against the built-in importers of
 //! the file type first, and the importer the reimport used is checked after.
+//!
+//! Several files at once (`paths`, or a folder or a pattern as `path`) are handled in `batch`:
+//! the same change on every matched file, one reimport, and a compact answer.
+
+mod batch;
 
 use super::export::{editor_has_project, exit_text, import_report, is_option_key, readable};
 use super::{ToolManager, bridge_error_result, str_arg};
@@ -80,9 +85,10 @@ pub fn catalog() -> Vec<Tool> {
         ).read_only(),
         super::tool(
             SET,
-            "Changes a file's import parameters (with importer, also the dock's \"Import As\") and reimports it. copy_from's parameters (same importer only) are copied first, then params. Options keep their type; strings such as \"Vector2(1, 1)\" are parsed. Uses the editor when it holds the project, else headless (waits for running godot_run_script calls). ignored_options: names the importer dropped (typo or other importer's); new_options: names new to the file. A new importer starts from its defaults; the answer gives importer, previous_importer and type. Refused for a file with no .import yet: run godot_resave_resources first.",
+            "Changes a file's import parameters (with importer, also the dock's \"Import As\") and reimports it. copy_from's parameters (same importer only) are copied first, then params. Options keep their type; strings such as \"Vector2(1, 1)\" are parsed. Uses the editor when it holds the project, else headless (waits for running godot_run_script calls). ignored_options: names the importer dropped (typo or other importer's); new_options: names new to the file. A new importer starts from its defaults; the answer gives importer, previous_importer and type. Refused for a file with no .import yet: run godot_resave_resources first. Batch (paths, or a folder or pattern as path): the same change on every matched imported file, one reimport, and counts, failures and changed_paths instead of params; refused when nothing matches, a matched file has no .import, or the files have different importers and importer is not given.",
             json!({
-                "path": path,
+                "path": {"type": "string", "description": "The imported file (not its .import), res:// or project-relative. A folder or a pattern (* and ? in a name, ** for any folders) makes it a batch."},
+                "paths": {"type": "array", "items": {"type": "string"}, "maxItems": batch::MAX_ENTRIES, "description": "Batch: files, folders or patterns such as res://art/**/*.png."},
                 "params": {
                     "type": "object",
                     "description": "By .import name: string, number or boolean, such as {\"compress/mode\": 2}.",
@@ -94,7 +100,7 @@ pub fn catalog() -> Vec<Tool> {
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Headless import limit. Default 300."},
                 "project_path": project_path
             }),
-            &["path"],
+            &[],
         ).destructive_idempotent(),
     ]
 }
@@ -159,11 +165,32 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
             );
         }
     };
+    if params.is_empty()
+        && ["copy_from", "importer"]
+            .iter()
+            .all(|key| str_arg(args, key).is_none_or(|value| value.trim().is_empty()))
+    {
+        return nothing_to_change();
+    }
     let project = match tools.resolve_project(args).await {
         Ok(project) => project.dir,
         Err(result) => return result,
     };
-    let file = match imported(&project, str_arg(args, "path").unwrap_or_default(), "path") {
+    let path = str_arg(args, "path").unwrap_or_default();
+    if args.get("paths").is_some_and(|paths| !paths.is_null())
+        || batch::names_several(&project, path)
+    {
+        return batch::set_many(tools, args, &project, params).await;
+    }
+    if path.trim().is_empty() {
+        return ToolResult::error(
+            "Pass path (one imported file) or paths (files, folders or patterns)",
+            &[
+                "Pass path, such as res://assets/sky.png, or paths, such as [\"res://art/**/*.png\"]",
+            ],
+        );
+    }
+    let file = match imported(&project, path, "path") {
         Ok(file) => file,
         Err(result) => return result,
     };
@@ -195,20 +222,7 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
             }
         },
     };
-    if params.is_empty() && copy_from.is_none() && importer.is_none() {
-        return ToolResult::error(
-            "Nothing to change: pass params, importer, copy_from or a mix",
-            &[
-                "Pass params, such as {\"compress/mode\": 2}",
-                "Pass importer to import the file as another resource, such as 3d_texture",
-                "Or pass copy_from: another imported file whose parameters to copy",
-            ],
-        );
-    }
-    let wants_reimport = args
-        .get("reimport")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let wants_reimport = wants_reimport(args);
 
     let mut report = if editor_has_project(tools, &project).await {
         let mut command = json!({
@@ -265,11 +279,7 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
             if let Some(before) = written_before {
                 newer_than(&file.sidecar, before);
             }
-            let limit = Duration::from_secs(
-                args.get("timeout_seconds")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(DEFAULT_TIMEOUT_SECONDS),
-            );
+            let limit = import_limit(args);
             // The import rewrites .godot: it waits for the script runs working in the project.
             let alone = tools.gates.exclusive(&project).await;
             let run = match tools.cli.import_project_within(&project, limit).await {
@@ -360,6 +370,32 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
         });
     }
     ToolResult::text(serde_json::to_string_pretty(&report).unwrap_or_default())
+}
+
+fn nothing_to_change() -> ToolResult {
+    ToolResult::error(
+        "Nothing to change: pass params, importer, copy_from or a mix",
+        &[
+            "Pass params, such as {\"compress/mode\": 2}",
+            "Pass importer to import the file as another resource, such as 3d_texture",
+            "Or pass copy_from: another imported file whose parameters to copy",
+        ],
+    )
+}
+
+fn wants_reimport(args: &Value) -> bool {
+    args.get("reimport")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// How long a headless import may take.
+fn import_limit(args: &Value) -> Duration {
+    Duration::from_secs(
+        args.get("timeout_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_SECONDS),
+    )
 }
 
 /// The report fields every set answer carries.
@@ -505,12 +541,18 @@ fn imported(project: &Path, requested: &str, field: &str) -> Result<Imported, To
 
 /// The tool error for an answer that carries an error code; `None` for an answer to use.
 fn refusal(answer: &Value, project: &Path) -> Option<ToolResult> {
+    let (message, fixes) = refusal_parts(answer, project)?;
+    Some(ToolResult::error(message, fixes))
+}
+
+/// The message and the recovery steps of an answer that carries an error code.
+fn refusal_parts(answer: &Value, project: &Path) -> Option<(String, &'static [&'static str])> {
     let code = str_arg(answer, "error")?;
     let file = str_arg(answer, "file")
         .map(|file| res_display(project, Path::new(file)))
         .unwrap_or_default();
     Some(match code {
-        "TYPE" => ToolResult::error(
+        "TYPE" => (
             format!(
                 "Option {} holds a {} (now {}); a value of another type is not stored, and nothing was changed",
                 str_arg(answer, "option").unwrap_or("?"),
@@ -522,7 +564,7 @@ fn refusal(answer: &Value, project: &Path) -> Option<ToolResult> {
             ),
             &["Send a value of the type the option has (godot_get_import_params lists the types)"],
         ),
-        "IMPORTER" => ToolResult::error(
+        "IMPORTER" => (
             format!(
                 "copy_from is imported by the {} importer and the file by the {} importer, so their parameters do not match; nothing was changed",
                 str_arg(answer, "source_importer").unwrap_or("?"),
@@ -530,14 +572,14 @@ fn refusal(answer: &Value, project: &Path) -> Option<ToolResult> {
             ),
             &["Copy from a file of the same kind (a texture from a texture)"],
         ),
-        "NO_IMPORT" => ToolResult::error(
+        "NO_IMPORT" => (
             format!(
                 "{} has no .import file yet",
                 str_arg(answer, "path").unwrap_or("The file")
             ),
             &["Import it first with godot_resave_resources, then call again"],
         ),
-        _ => ToolResult::error(
+        _ => (
             format!(
                 "Godot could not use {file}: {}",
                 str_arg(answer, "message").unwrap_or(code)

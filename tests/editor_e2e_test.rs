@@ -7173,6 +7173,57 @@ async fn import_params_are_set_and_reimported_through_the_editor() {
 
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ editor executable"]
+async fn a_pattern_changes_import_params_of_many_files_through_the_editor() {
+    use godot_mcp::cli_runner::CliRunner;
+    use godot_mcp::tools::ToolManager;
+    use std::sync::Arc;
+
+    let icon = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#3a3\"/></svg>\n";
+    let editor = start_editor_with(
+        None,
+        "",
+        &[("batch_a.svg", icon), ("batch_b.svg", icon)],
+        "",
+    )
+    .await;
+    let project = editor.project.clone();
+    let (godot, _) = godot_binaries();
+    let tools = Arc::new(
+        ToolManager::new(BridgeClient::new(editor.port), CliRunner::new(godot))
+            .with_working_dir(project.clone()),
+    );
+    let args = json!({"path": "res://batch_*.svg",
+                      "params": {"compress/mode": 1, "compress/lossy_quality": 0.85}});
+    let result = Arc::clone(&tools)
+        .call_tool("godot_set_import_params", args.clone())
+        .await;
+    let text = tool_text(&result);
+    assert!(!result.is_error, "{text}");
+    let set: Value = serde_json::from_str(&text).expect("JSON report");
+    assert_eq!(set["source"], "editor");
+    assert_eq!(set["matched"], 2, "{set}");
+    assert_eq!(set["changed"], 2, "{set}");
+    assert_eq!(set["reimported"], true, "{set}");
+    assert_eq!(set["ignored_options"], json!([]), "{set}");
+    for file in ["batch_a.svg.import", "batch_b.svg.import"] {
+        let sidecar = std::fs::read_to_string(project.join(file)).expect("sidecar");
+        assert!(sidecar.contains("compress/mode=1"), "{sidecar}");
+        assert!(sidecar.contains("compress/lossy_quality=0.85"), "{sidecar}");
+        assert!(
+            sidecar.contains(".ctex"),
+            "the editor reimported {file}: {sidecar}"
+        );
+    }
+    let again = Arc::clone(&tools)
+        .call_tool("godot_set_import_params", args)
+        .await;
+    let again: Value = serde_json::from_str(&tool_text(&again)).expect("JSON report");
+    assert_eq!(again["unchanged"], 2, "{again}");
+    assert_eq!(again["reimported"], false, "{again}");
+}
+
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ editor executable"]
 async fn an_image_is_imported_as_a_texture_3d_through_the_editor() {
     use godot_mcp::cli_runner::CliRunner;
     use godot_mcp::tools::ToolManager;

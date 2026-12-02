@@ -425,6 +425,58 @@ async fn import_params_are_read_set_copied_and_reimported_headless() {
 
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ editor executable"]
+async fn a_pattern_changes_the_import_parameters_of_many_files_with_one_import() {
+    let dir = project();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("art/sub")).expect("art/sub");
+    std::fs::write(root.join("art/a.svg"), ICON).expect("a.svg");
+    std::fs::write(root.join("art/sub/b.svg"), ICON).expect("b.svg");
+    let tools = manager();
+    report(&call(&tools, "godot_resave_resources", json!({}), root).await);
+
+    let args = json!({"path": "res://art/**/*.svg",
+                      "params": {"compress/mode": 1, "compress/lossy_quality": 0.85}});
+    let set = report(&call(&tools, "godot_set_import_params", args.clone(), root).await);
+    assert_eq!(set["source"], "headless");
+    assert_eq!(set["matched"], 2, "{set}");
+    assert_eq!(set["changed"], 2, "{set}");
+    assert_eq!(set["failed"], 0, "{set}");
+    assert_eq!(set["reimported"], true, "{set}");
+    assert_eq!(
+        set["changed_paths"],
+        json!(["res://art/a.svg", "res://art/sub/b.svg"])
+    );
+    assert_eq!(set["ignored_options"], json!([]), "{set}");
+    for file in ["art/a.svg.import", "art/sub/b.svg.import"] {
+        let sidecar = std::fs::read_to_string(root.join(file)).expect("sidecar");
+        assert!(sidecar.contains("compress/mode=1"), "{sidecar}");
+        assert!(sidecar.contains("compress/lossy_quality=0.85"), "{sidecar}");
+    }
+    let untouched = std::fs::read_to_string(root.join("icon.svg.import")).expect("icon");
+    assert!(untouched.contains("compress/mode=0"), "{untouched}");
+
+    let again = report(&call(&tools, "godot_set_import_params", args, root).await);
+    assert_eq!(again["unchanged"], 2, "{again}");
+    assert_eq!(again["reimported"], false, "{again}");
+
+    let wrong = call(
+        &tools,
+        "godot_set_import_params",
+        json!({"paths": ["res://art"], "params": {"compress/mode": "lossy"}}),
+        root,
+    )
+    .await;
+    assert!(wrong.is_error, "{}", text(&wrong));
+    assert!(
+        text(&wrong).contains("No matched file could be changed"),
+        "{}",
+        text(&wrong)
+    );
+    assert!(text(&wrong).contains("holds a int"), "{}", text(&wrong));
+}
+
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ editor executable"]
 async fn an_image_is_imported_as_a_texture_3d_headless() {
     let dir = project();
     let root = dir.path();
