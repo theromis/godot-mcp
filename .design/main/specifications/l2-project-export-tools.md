@@ -1,6 +1,6 @@
 # Project Export Tools (Realization)
 
-**Version:** 1.1.0
+**Version:** 1.2.0
 **Status:** Stable
 **Layer:** implementation
 **Implements:** l1-project-export.md
@@ -11,7 +11,7 @@ Where each invariant of the project export concept is kept: the module of the Ru
 
 ## Related Specifications
 
-- [l1-project-export.md](l1-project-export.md) - Parent concept: EX-1 to EX-8.
+- [l1-project-export.md](l1-project-export.md) - Parent concept: EX-1 to EX-9.
 - [l2-tool-handlers.md](l2-tool-handlers.md) - §5.12 describes the presets, the export and their limits.
 - [l1-tool-catalog.md](l1-tool-catalog.md) - TL-4 and TL-5, which EX-4 and EX-7 rely on.
 - [l2-test-suite.md](l2-test-suite.md) - The opt-in end-to-end file that runs the tools against a real engine.
@@ -37,6 +37,7 @@ The export tools have no editor-side half: everything runs in `src/tools/export.
 | EX-6 Honest result | The answer carries `ok`, the path, the size, the exit code, the duration and the log; a missing preset, a missing template, a failed import, no file written and a timeout are errors | `an_unknown_preset_is_refused_before_anything_is_imported`; `a_missing_export_template_is_named_with_a_way_out`; `an_export_that_writes_no_file_is_an_error` |
 | EX-7 Bounded, no injection | `timeout_seconds` (1 to 3600) for the import and for the export, each; a run over the limit is killed with its process tree; no caller string reaches the command line as a bare argument | `export_outputs_and_preset_names_are_checked_before_godot_runs`; `creating_a_preset_needs_a_platform` |
 | EX-8 Pack check | `src/tools/pack_run.rs` (§5.15 of the tool handlers) | `a_pack_run_names_a_file_the_game_loads_by_a_built_path` (`tests/export_e2e_test.rs`) and the stand-in tests of the command line, the missing files and the refused arguments |
+| EX-9 One export, one engine | `chosen_godot` in `src/tools/export.rs` checks `godot_path` (absolute, an existing file, executable on Unix) before anything runs; one `CliRunner` of that executable lists the presets, imports and exports, and the answer carries `godot_path` | `an_export_runs_the_godot_executable_named_by_godot_path`; `a_godot_path_that_is_not_an_absolute_executable_is_refused_before_godot_runs` |
 
 ## 7. Drawbacks & Alternatives
 
@@ -58,3 +59,4 @@ The export tools have no editor-side half: everything runs in `src/tools/export.
 | --- | --- | --- | --- |
 | 1.0.0 | 2026-11-05 | Agent (magic.spec) | Created: `l1-project-export.md` had no implementation specification of its own. The table names, for each of EX-1 to EX-7, the module and the test that keep it; the mechanisms stay in §5.12 of the tool handlers. |
 | 1.1.0 | 2026-11-27 | Agent (magic.spec) | [ADDED] The row of EX-8. [MODIFIED] The row of EX-1. Source: pull requests 150 and 151. Stable → RFC → Stable after Post-Update Review. |
+| 1.2.0 | 2026-12-02 | Agent (magic.spec) | [ADDED] The row of EX-9 (`godot_path`). Stable → RFC → Stable after Post-Update Review. |
