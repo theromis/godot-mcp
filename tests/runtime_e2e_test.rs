@@ -123,6 +123,7 @@ var last_mouse := Vector2.ZERO
 var scale_seen := 1.0
 var pad_presses := 0
 var tiny_presses := 0
+var wheel_log: Array = []
 var firefly_law: RefCounted
 var river: RefCounted
 var round_state: RefCounted
@@ -175,6 +176,8 @@ func _input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
         last_key = OS.get_keycode_string(event.keycode)
     elif event is InputEventMouseButton:
+        if event.button_index >= MOUSE_BUTTON_WHEEL_UP and event.button_index <= MOUSE_BUTTON_WHEEL_RIGHT:
+            wheel_log.append("%d:%s:%.1f" % [event.button_index, event.pressed, event.factor])
         last_mouse = event.position
         if event.pressed:
             mouse_presses += 1
@@ -3739,6 +3742,89 @@ func run() -> Dictionary:
     assert_eq!(value["point"], "BAD_PARAMS", "{value}");
     let tree = call(&tools, "godot_game_tree", json!({"run_id": run_id})).await;
     assert!(!tree.is_error, "{}", text_of(&tree));
+
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+}
+
+/// A wheel notch (a mouse wheel, a trackpad scroll or a Digital Crown turn, which Godot all
+/// reports as wheel buttons) is a `mouse_button` or `click` tap: a press and a release with
+/// factor 1. A wheel button cannot be held, by a phase or by a drag.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_wheel_button_taps_one_notch_and_cannot_be_held() {
+    let project = project();
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({"project_path": project.path(), "mode": "process", "headless": true}),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+
+    let input = call(
+        &tools,
+        "godot_game_input",
+        json!({"run_id": run_id, "steps": [
+            {"type": "mouse_button", "button": "wheel_up", "x": 10, "y": 20},
+            {"type": "mouse_button", "button": "wheel_down", "x": 10, "y": 20},
+            {"type": "mouse_button", "button": "wheel_left", "x": 10, "y": 20, "phase": "tap"},
+            {"type": "click", "button": "wheel_right", "x": 10, "y": 20},
+            {"type": "wait", "frames": 2}
+        ]}),
+    )
+    .await;
+    assert!(!input.is_error, "{}", text_of(&input));
+    let got = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": ".", "properties": ["wheel_log", "last_mouse"]}),
+    )
+    .await;
+    assert!(!got.is_error, "{}", text_of(&got));
+    let values = &json_of(&got)["properties"];
+    let log: Vec<String> = values["wheel_log"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        log,
+        [
+            "4:true:1.0",
+            "4:false:1.0",
+            "5:true:1.0",
+            "5:false:1.0",
+            "6:true:1.0",
+            "6:false:1.0",
+            "7:true:1.0",
+            "7:false:1.0"
+        ],
+        "{values}"
+    );
+
+    for step in [
+        json!({"type": "mouse_button", "button": "wheel_up", "x": 10, "y": 20, "phase": "press"}),
+        json!({"type": "mouse_button", "button": "wheel_down", "x": 10, "y": 20, "phase": "release"}),
+        json!({"type": "swipe", "button": "wheel_up", "x": 10, "y": 10, "to_x": 20, "to_y": 20}),
+        json!({"type": "path", "button": "wheel_down", "points": [[1, 1], [5, 5]]}),
+    ] {
+        let refused = call(
+            &tools,
+            "godot_game_input",
+            json!({"run_id": run_id, "steps": [step.clone()]}),
+        )
+        .await;
+        assert!(refused.is_error, "{step}: {}", text_of(&refused));
+        let message = text_of(&refused);
+        assert!(message.contains("wheel_"), "{step}: {message}");
+    }
 
     let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
     assert!(!stopped.is_error, "{}", text_of(&stopped));
