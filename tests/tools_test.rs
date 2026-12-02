@@ -7368,6 +7368,252 @@ async fn an_importer_change_goes_to_the_editor_that_has_the_project() {
     assert_eq!(sent["params"]["importer"], "3d_texture");
 }
 
+/// A project with three imported textures under res://art and an imported sound.
+fn project_with_textures() -> tempfile::TempDir {
+    let project = project_dir();
+    let art = project.path().join("art");
+    std::fs::create_dir_all(&art).expect("art");
+    for name in ["a", "b", "c"] {
+        std::fs::write(art.join(format!("{name}.png")), b"png").expect("png");
+        std::fs::write(
+            art.join(format!("{name}.png.import")),
+            "[remap]\n\nimporter=\"texture\"\n\n[params]\n\ncompress/mode=0\n",
+        )
+        .expect("sidecar");
+    }
+    std::fs::write(art.join("hit.wav"), b"wav").expect("wav");
+    std::fs::write(art.join("hit.wav.import"), "[remap]\n\nimporter=\"wav\"\n").expect("wav");
+    project
+}
+
+/// A stand-in engine for batch import parameter calls: `set_many` and `get_many` requests get
+/// the given answers, `--import` succeeds. Every call is logged.
+#[cfg(unix)]
+fn batch_import_godot(dir: &Path, set_answer: &str, get_answer: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let calls = dir.join("calls.txt");
+    let path = dir.join("batch_import_godot.sh");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nwhile [ $# -gt 0 ]; do [ \"$1\" = --path ] && dir=\"$2\"; shift; done\ncase \"$(cat \"$dir/request.json\" 2>/dev/null)\" in\n  *'\"action\":\"get_many\"'*) echo 'GODOT_MCP_IMPORT={get_answer}' ;;\n  *'\"action\":\"set_many\"'*) echo 'GODOT_MCP_IMPORT={set_answer}' ;;\n  *) echo imported ;;\nesac\n",
+            calls.display()
+        ),
+    )
+    .expect("write batch import godot");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod batch import godot");
+    (path, calls)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pattern_changes_every_matched_texture_in_one_run_and_one_import() {
+    let project = project_with_textures();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, calls) = batch_import_godot(
+        engine.path(),
+        r#"{"results":[{"importer":"texture","changed":["compress/mode","bogus/option"],"new_options":["bogus/option"]},{"importer":"texture","changed":[],"new_options":[]},{"error":"TYPE","option":"compress/mode","expected":"int","current":0}]}"#,
+        r#"{"results":[{"importer":"texture","type":"CompressedTexture2D","params":{"compress/mode":1},"types":{}}]}"#,
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    let result = manager_in(cwd.path(), godot)
+        .call_tool(
+            "godot_set_import_params",
+            json!({"path": "res://art/**/*.png", "params": {"compress/mode": 1, "bogus/option": 1},
+                   "project_path": project.path()}),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    let report: Value = serde_json::from_str(&text(&result)).expect("JSON report");
+    assert_eq!(report["source"], "headless");
+    assert_eq!(report["matched"], 3);
+    assert_eq!(report["changed"], 1);
+    assert_eq!(report["unchanged"], 1);
+    assert_eq!(report["failed"], 1);
+    assert_eq!(report["changed_paths"], json!(["res://art/a.png"]));
+    assert_eq!(report["failures"][0]["path"], "res://art/c.png");
+    assert!(
+        report["failures"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("holds a int"),
+        "{report}"
+    );
+    assert_eq!(report["reimported"], true);
+    assert_eq!(report["importer"], "texture");
+    assert_eq!(report["ignored_options"], json!(["bogus/option"]));
+    for key in ["params", "types", "after"] {
+        assert!(report.get(key).is_none(), "{key} in {report}");
+    }
+    let calls = std::fs::read_to_string(&calls).expect("calls");
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 3, "set_many, import, get_many: {calls}");
+    assert!(lines[1].ends_with("--import"), "{calls}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_batch_that_changes_nothing_is_not_imported() {
+    let project = project_with_textures();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let unchanged = r#"{"importer":"texture","changed":[],"new_options":[]}"#;
+    let (godot, calls) = batch_import_godot(
+        engine.path(),
+        &format!(r#"{{"results":[{unchanged},{unchanged}]}}"#),
+        r#"{"results":[]}"#,
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    let result = manager_in(cwd.path(), godot)
+        .call_tool(
+            "godot_set_import_params",
+            json!({"paths": ["res://art/a.png", "art/b.png", "res://art/a.png"],
+                   "params": {"compress/mode": 0}, "project_path": project.path()}),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    let report: Value = serde_json::from_str(&text(&result)).expect("JSON report");
+    assert_eq!(report["matched"], 2);
+    assert_eq!(report["unchanged"], 2);
+    assert_eq!(report["reimported"], false);
+    assert!(
+        report["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Nothing changed"),
+        "{report}"
+    );
+    let calls = std::fs::read_to_string(&calls).expect("calls");
+    assert!(!calls.contains("--import"), "{calls}");
+}
+
+#[tokio::test]
+async fn a_batch_is_refused_whole_before_anything_is_written() {
+    let project = project_with_textures();
+    std::fs::write(project.path().join("art/new.png"), b"png").expect("new.png");
+    std::fs::write(project.path().join("sound.ogg"), b"ogg").expect("ogg");
+    std::fs::write(
+        project.path().join("sound.ogg.import"),
+        "[remap]\n\nimporter=\"oggvorbisstr\"\n",
+    )
+    .expect("ogg sidecar");
+    for (args, expected) in [
+        (
+            json!({"path": "res://art/*.png", "params": {"compress/mode": 1}}),
+            "res://art/new.png",
+        ),
+        (
+            json!({"path": "res://art/*.png", "params": {"compress/mode": 1}}),
+            "godot_resave_resources",
+        ),
+        (
+            json!({"path": "res://none/**/*.png", "params": {"compress/mode": 1}}),
+            "No imported file of the project matches",
+        ),
+        (
+            json!({"paths": ["res://art/a.png", "res://art/hit.wav"], "params": {"compress/mode": 1}}),
+            "different importers: texture (1), wav (1)",
+        ),
+        (
+            json!({"paths": ["res://art/a.png"], "copy_from": "res://sound.ogg"}),
+            "oggvorbisstr importer",
+        ),
+        (
+            json!({"paths": ["res://art/a.png", "res://art/hit.wav"], "importer": "3d_texture"}),
+            "does not fit 1 matched file",
+        ),
+        (
+            json!({"paths": "res://art/*.png", "params": {"compress/mode": 1}}),
+            "must be an array",
+        ),
+        (
+            json!({"path": "res://../*.png", "params": {"compress/mode": 1}}),
+            "Parent directory",
+        ),
+        (json!({"paths": ["res://art"]}), "Nothing to change"),
+    ] {
+        let mut args = args;
+        args["project_path"] = json!(project.path());
+        let result = call("godot_set_import_params", args.clone()).await;
+        assert!(result.is_error, "{args}");
+        assert!(
+            text(&result).contains(expected),
+            "{args}: {}",
+            text(&result)
+        );
+    }
+    let sidecar = std::fs::read_to_string(project.path().join("art/a.png.import")).expect("a");
+    assert!(sidecar.contains("compress/mode=0"), "{sidecar}");
+}
+
+#[tokio::test]
+async fn a_batch_through_the_editor_changes_each_file_then_reimports_them_together() {
+    use common::{MockBridge, Reply};
+    let project = project_with_textures();
+    let dir = project.path().to_string_lossy().replace('\\', "/");
+    let bridge = MockBridge::start(move |command| match command["type"].as_str() {
+        Some("get_project_info") => Reply::Ok(json!({"project_dir": dir})),
+        Some("import_params") if command["params"]["action"] == "get" => Reply::Ok(json!({
+            "importer": "texture", "type": "CompressedTexture2D",
+            "params": {"compress/mode": 1}, "types": {}
+        })),
+        Some("import_params") if command["params"]["path"] == "res://art/b.png" => {
+            Reply::Ok(json!({"importer": "texture", "changed": [], "new_options": []}))
+        }
+        Some("import_params") => Reply::Ok(json!({
+            "importer": "texture", "changed": ["compress/mode"], "new_options": []
+        })),
+        Some("resave_resources") => Reply::Ok(json!({
+            "reimported": ["res://art/a.png", "res://art/c.png"]
+        })),
+        _ => Reply::Ok(json!({})),
+    })
+    .await;
+    let manager = Arc::new(ToolManager::new(
+        BridgeClient::new(bridge.port),
+        CliRunner::new(PathBuf::from("unused-godot")),
+    ));
+    let result = Arc::clone(&manager)
+        .call_tool(
+            "godot_set_import_params",
+            json!({"paths": ["res://art/*.png"], "params": {"compress/mode": 1},
+                   "project_path": project.path()}),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    let report: Value = serde_json::from_str(&text(&result)).expect("JSON report");
+    assert_eq!(report["source"], "editor");
+    assert_eq!(report["matched"], 3, "{report}");
+    assert_eq!(report["changed"], 2);
+    assert_eq!(report["unchanged"], 1);
+    assert_eq!(report["reimported"], true);
+    assert_eq!(
+        report["changed_paths"],
+        json!(["res://art/a.png", "res://art/c.png"])
+    );
+    let received = bridge.received.lock().expect("received").clone();
+    let sets: Vec<&Value> = received
+        .iter()
+        .filter(|command| {
+            command["type"] == "import_params" && command["params"]["action"] == "set"
+        })
+        .collect();
+    assert_eq!(sets.len(), 3);
+    assert!(
+        sets.iter()
+            .all(|command| command["params"]["reimport"] == false)
+    );
+    let reimports: Vec<&Value> = received
+        .iter()
+        .filter(|command| command["type"] == "resave_resources")
+        .collect();
+    assert_eq!(reimports.len(), 1);
+    assert_eq!(
+        reimports[0]["params"]["paths"],
+        json!(["res://art/a.png", "res://art/c.png"])
+    );
+}
+
 /// A project holding the addon of an older server, and a fake editor of it that runs that addon:
 /// it knows `get_project_info` and answers every command in `unknown` as the old addon does.
 async fn editor_with_old_addon(

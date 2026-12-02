@@ -461,8 +461,19 @@ func _answer() -> Dictionary:
 	if typeof(request) != TYPE_DICTIONARY:
 		return {"error": "BAD_REQUEST", "message": "the request could not be read"}
 	var ops: GDScript = load("res://import_ops.gd")
+	var action: String = str(request.get("action", ""))
+	if action == "get_many" or action == "set_many":
+		var files: Variant = request.get("files", [])
+		var results: Array = []
+		if typeof(files) == TYPE_ARRAY:
+			for item: Variant in files:
+				var one: String = str(item)
+				var answer: Dictionary = ops.call("describe", one) if action == "get_many" else ops.call("change", one, request)
+				answer["file"] = one
+				results.append(answer)
+		return {"results": results}
 	var file: String = str(request.get("file", ""))
-	if str(request.get("action", "")) == "get":
+	if action == "get":
 		return ops.call("describe", file)
 	return ops.call("change", file, request)
 "#;
@@ -1558,6 +1569,8 @@ impl CliRunner {
     /// Godot's own `ConfigFile`, through the addon's `editor/import_ops.gd`, the code the editor
     /// bridge uses. Same throw-away project as [`Self::export_presets`]; `copy_from` names another
     /// `.import` file and `params` the options to set. Returns the script's JSON answer.
+    /// `get_many` and `set_many` do the same for every `.import` file in `files` in one run and
+    /// answer `{"results": [...]}`, one answer per file with its `file`.
     pub async fn import_params(&self, request: &serde_json::Value) -> Result<serde_json::Value> {
         self.config_script(
             "import-params",
