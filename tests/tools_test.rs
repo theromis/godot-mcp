@@ -6351,6 +6351,165 @@ async fn an_export_imports_first_and_reports_the_written_pack() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn an_export_runs_the_godot_executable_named_by_godot_path() {
+    let project = project_dir();
+    let configured = tempfile::tempdir().expect("configured engine dir");
+    let (default_godot, default_calls) = exporting_godot(configured.path(), ONE_PRESET, "exit 1");
+    let custom = tempfile::tempdir().expect("custom engine dir");
+    let (custom_godot, custom_calls) = exporting_godot(
+        custom.path(),
+        ONE_PRESET,
+        "printf 'GDPC0123456789' > \"$out\"",
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    // The person lists the custom build next to another executable, separated as PATH is.
+    let listed = std::env::join_paths([cwd.path().join("other_godot"), custom_godot.clone()])
+        .expect("join paths");
+    let tools = Arc::new(
+        ToolManager::new(
+            BridgeClient::new(free_port()),
+            CliRunner::new(default_godot),
+        )
+        .with_working_dir(cwd.path().to_path_buf())
+        .with_godot_paths(Some(PathBuf::from(listed))),
+    );
+    let result = tools
+        .call_tool(
+            "godot_export_project",
+            json!({
+                "preset": "Data",
+                "project_path": project.path(),
+                "godot_path": custom_godot,
+            }),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    let report: Value = serde_json::from_str(&text(&result)).expect("JSON report");
+    assert_eq!(report["ok"], true);
+    assert_eq!(
+        report["godot_path"],
+        custom_godot.display().to_string(),
+        "the answer names the executable that exported"
+    );
+    let calls = std::fs::read_to_string(&custom_calls).expect("custom calls");
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 3, "presets, import, export: {calls}");
+    assert!(lines[1].ends_with("--import"), "{calls}");
+    assert!(lines[2].contains("--export-pack Data "), "{calls}");
+    assert!(
+        !default_calls.exists(),
+        "GODOT_PATH is not run when godot_path is given"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_godot_path_that_is_not_an_absolute_executable_is_refused_before_godot_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, calls) = exporting_godot(engine.path(), ONE_PRESET, "exit 1");
+    let plain = engine.path().join("not_executable");
+    std::fs::write(&plain, "#!/bin/sh\n").expect("write plain file");
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let cases = [
+        json!("godot.macos.editor.arm64"),
+        json!("-v"),
+        json!(engine.path().join("missing_godot")),
+        json!(engine.path()),
+        json!(plain),
+        json!(""),
+    ];
+    let cwd = tempfile::tempdir().expect("working dir");
+    let tools = manager_in(cwd.path(), godot);
+    for godot_path in cases {
+        let result = Arc::clone(&tools)
+            .call_tool(
+                "godot_export_project",
+                json!({
+                    "preset": "Data",
+                    "project_path": project.path(),
+                    "godot_path": godot_path,
+                }),
+            )
+            .await;
+        assert!(result.is_error, "{godot_path} is refused");
+        let message = text(&result);
+        assert!(message.contains("godot_path"), "{godot_path}: {message}");
+        assert!(
+            message.contains("absolute path"),
+            "says what to pass: {message}"
+        );
+    }
+    assert!(!calls.exists(), "no Godot ran: the default one either");
+}
+
+/// An executable the person did not list in GODOT_MCP_GODOT_PATHS is refused before anything
+/// runs, even when it is a working Godot: a call steered by text in a project must not choose
+/// the programs the server runs. A link to a listed executable is that executable.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_godot_path_the_person_did_not_allow_is_refused_before_godot_runs() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, calls) = exporting_godot(engine.path(), ONE_PRESET, "exit 1");
+    let other = tempfile::tempdir().expect("other engine dir");
+    let (unlisted, unlisted_calls) = exporting_godot(
+        other.path(),
+        ONE_PRESET,
+        "printf 'GDPC0123456789' > \"$out\"",
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    let tools = manager_in(cwd.path(), godot.clone());
+    let result = Arc::clone(&tools)
+        .call_tool(
+            "godot_export_project",
+            json!({
+                "preset": "Data",
+                "project_path": project.path(),
+                "godot_path": unlisted,
+            }),
+        )
+        .await;
+    assert!(result.is_error, "{}", text(&result));
+    let message = text(&result);
+    assert!(
+        message.contains("not one of the Godot executables"),
+        "{message}"
+    );
+    assert!(
+        message.contains("GODOT_MCP_GODOT_PATHS"),
+        "names the setting: {message}"
+    );
+    assert!(!calls.exists(), "GODOT_PATH did not run");
+    assert!(
+        !unlisted_calls.exists(),
+        "the unlisted executable did not run"
+    );
+
+    // GODOT_PATH itself, named through a link, is always allowed.
+    let link = cwd.path().join("godot_link");
+    std::os::unix::fs::symlink(&godot, &link).expect("link");
+    let through_link = tools
+        .call_tool(
+            "godot_export_project",
+            json!({
+                "preset": "Data",
+                "project_path": project.path(),
+                "godot_path": link,
+            }),
+        )
+        .await;
+    assert!(
+        !text(&through_link).contains("not one of the Godot executables"),
+        "{}",
+        text(&through_link)
+    );
+    assert!(calls.exists(), "GODOT_PATH ran through the link");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn an_unknown_preset_is_refused_before_anything_is_imported() {
     let project = project_dir();
     let engine = tempfile::tempdir().expect("engine dir");

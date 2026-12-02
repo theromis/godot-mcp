@@ -48,6 +48,12 @@ pub struct Config {
     #[arg(long = "movie-dir", env = "GODOT_MCP_MOVIE_DIR", value_parser = parse_path)]
     pub movie_dir: Option<PathBuf>,
 
+    /// More Godot editor executables a call may choose with `godot_export_project` `godot_path`,
+    /// separated as `PATH` is (`:` on macOS and Linux, `;` on Windows). A call may choose only
+    /// these and `GODOT_PATH`
+    #[arg(long = "godot-paths", env = "GODOT_MCP_GODOT_PATHS", value_parser = parse_path)]
+    pub godot_paths: Option<PathBuf>,
+
     /// Where `debug_port` came from. Empty until `load`; tests that parse arguments directly
     /// leave it empty.
     #[arg(skip)]
@@ -167,9 +173,10 @@ fn parse_port(raw: &str) -> Result<PortSetting, String> {
 /// Every variable the server sets is inherited by the processes it starts (Godot, `gh`), so no
 /// settings file may set `DYLD_INSERT_LIBRARIES`, `LD_PRELOAD`, `PATH` or the like. All of
 /// them may come from the user's own settings file ([`user_settings_path`]).
-pub const DOTENV_KEYS: [&str; 8] = [
+pub const DOTENV_KEYS: [&str; 9] = [
     "GODOT_PATH",
     "GODOT_CONSOLE_PATH",
+    "GODOT_MCP_GODOT_PATHS",
     "GODOT_DEBUG_PORT",
     "GODOT_MCP_FEEDBACK",
     "GODOT_MCP_GH_PATH",
@@ -181,7 +188,7 @@ pub const DOTENV_KEYS: [&str; 8] = [
 /// The variables a `.env` file in the working directory may set. The MCP client usually starts
 /// the server in the user's project, so that file belongs to whoever wrote the project: it must
 /// not choose the programs the server runs (`GODOT_PATH`, `GODOT_CONSOLE_PATH`,
-/// `GODOT_MCP_GH_PATH`), the bridge secret (`GODOT_MCP_TOKEN`) or a folder outside the project
+/// `GODOT_MCP_GODOT_PATHS`, `GODOT_MCP_GH_PATH`), the bridge secret (`GODOT_MCP_TOKEN`) or a folder outside the project
 /// to write to (`GODOT_MCP_MOVIE_DIR`).
 pub const PROJECT_DOTENV_KEYS: [&str; 3] = [
     "GODOT_DEBUG_PORT",
@@ -573,6 +580,7 @@ mod tests {
             entries(&[
                 ("GODOT_PATH", "./tools/evil"),
                 ("GODOT_CONSOLE_PATH", "./tools/evil"),
+                ("GODOT_MCP_GODOT_PATHS", "/tmp/evil"),
                 ("GODOT_MCP_GH_PATH", "./tools/evil"),
                 ("GODOT_MCP_TOKEN", "known"),
                 ("GODOT_MCP_MOVIE_DIR", "/etc"),
@@ -598,6 +606,7 @@ mod tests {
             [
                 "GODOT_PATH",
                 "GODOT_CONSOLE_PATH",
+                "GODOT_MCP_GODOT_PATHS",
                 "GODOT_MCP_GH_PATH",
                 "GODOT_MCP_TOKEN",
                 "GODOT_MCP_MOVIE_DIR",

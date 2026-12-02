@@ -55,7 +55,8 @@ impl McpServer {
         let tool_manager = Arc::new(
             ToolManager::new(bridge, cli)
                 .with_feedback(config.feedback, config.gh_path.clone())
-                .with_movie_dir(config.movie_dir.clone()),
+                .with_movie_dir(config.movie_dir.clone())
+                .with_godot_paths(config.godot_paths.clone()),
         );
 
         Self { tool_manager }

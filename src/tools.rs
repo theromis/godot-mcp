@@ -63,6 +63,9 @@ pub struct ToolManager {
     loaded_addon: StdMutex<Option<(u64, addon_update::Loaded)>>,
     /// The folder outside the project that Movie Maker recordings may go to, set by the person.
     movie_dir: Option<PathBuf>,
+    /// The Godot editor executables besides `GODOT_PATH` that `godot_export_project` may run,
+    /// set by the person (`GODOT_MCP_GODOT_PATHS`).
+    godot_paths: Vec<PathBuf>,
     /// How long a call that would write project.godot waits for an editor this server launched
     /// for the project to connect, before it refuses to write behind it.
     editor_connect_wait: std::time::Duration,
@@ -82,6 +85,7 @@ impl ToolManager {
             gates: project_gate::ProjectGates::default(),
             loaded_addon: StdMutex::default(),
             movie_dir: None,
+            godot_paths: Vec::new(),
             editor_connect_wait: editor::EDITOR_CONNECT_WAIT,
         }
     }
@@ -107,6 +111,19 @@ impl ToolManager {
     /// Lets Movie Maker recordings be written inside `dir` as well as inside the project.
     pub fn with_movie_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.movie_dir = dir.filter(|dir| !dir.as_os_str().is_empty());
+        self
+    }
+
+    /// Lets `godot_export_project` run the Godot editor executables in `paths` (separated as
+    /// `PATH` is) as well as `GODOT_PATH`.
+    pub fn with_godot_paths(mut self, paths: Option<PathBuf>) -> Self {
+        self.godot_paths = paths
+            .map(|paths| {
+                std::env::split_paths(&paths)
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         self
     }
 

@@ -1,6 +1,6 @@
 # Project Export
 
-**Version:** 1.1.0
+**Version:** 1.2.0
 **Status:** Stable
 **Layer:** concept
 
@@ -22,10 +22,11 @@ Before these tools an agent could build and run a game but not ship it: presets 
 
 ## 2. Constraints & Assumptions
 
-- The tools are `godot_list_export_presets`, `godot_set_export_preset`, `godot_export_project` and `godot_run_pack`. They run the Godot executable named by `GODOT_PATH`, which must be an editor build: export templates and `--export-*` exist only there.
+- The tools are `godot_list_export_presets`, `godot_set_export_preset`, `godot_export_project` and `godot_run_pack`. They run the Godot executable named by `GODOT_PATH`, which must be an editor build: export templates and `--export-*` exist only there. An export may name another editor executable for that one call (EX-9).
 - `export_presets.cfg` is Godot's file. It is read and written by Godot's own configuration reader and writer, never by text editing, so a preset made here equals one made in Project > Export.
 - A running editor keeps the presets in memory and writes them back when its Export dialog changes one; a preset changed on disk while the editor has the project open would be lost at that moment.
 - A pack (`.pck` or `.zip`) holds the project data only and needs no export template; it runs with an engine binary of the same version. A release or debug build needs the export templates of that exact Godot version, or the preset's own template options.
+- [DR] An export may run another editor executable, named per call. A platform port that only a custom engine build provides (a watchOS port, say) is skipped by the configured editor, so its preset cannot be exported otherwise. Rejected: a second server setting (one more variable for every project, and a server restart to switch builds), and a server started per build (the agent loses its editor bridge and running games). The caller can already run any code through a one-off script, so naming the program gives it no new power; the path must still be absolute so it never reads as an option. Override: `/magic.spec amend l1-project-export.md "export executable"`.
 - [DR] The output stays inside the project. Rejected: any path the caller names (the server would write wherever it can), and an extra allow-list of export folders (one more setting for a case the caller solves by copying the file afterwards). Override: `/magic.spec amend l1-project-export.md "export folders"`.
 - [DR] An existing output file is replaced without an overwrite flag. An export is a build product that is rebuilt on purpose, and an agent re-exporting after a fix would otherwise have to delete it first; EX-4 keeps every project file out of reach. Rejected: TL-4's overwrite flag (a flag nobody would leave off). Override: `/magic.spec amend l1-project-export.md "overwrite flag"`.
 
@@ -39,6 +40,7 @@ Before these tools an agent could build and run a game but not ship it: presets 
 - **EX-6 Honest result.** The answer says whether the export worked, with the output path, its size, the exit code, the duration, Godot's error and warning lines and the end of its log. A missing preset, a missing export template, a failed import, an export that wrote no file, or a run that hit its time limit is an error that carries that log.
 - **EX-7 Bounded and injection-free.** The import and the export each have a time limit the caller can set, and a run that exceeds it is killed with its process tree. No caller string reaches the engine command line as an option or the source of a generated script: a preset request reaches the engine only as data, and an output path only as an absolute path.
 - **EX-8 A pack can be checked before it ships.** An exported pack is run with the engine for a bounded time, from an empty folder so that no project file stands in for a missing one, and the answer names each resource the game failed to load and the errors it logged. A trimmed export leaves out what a game loads by a path built at run time; this is how the caller finds it. The run ends with its process tree and is not a run the other tools manage.
+- **EX-9 One export, one engine.** An export that names an editor executable runs that executable for every step of the call (the preset listing, the import and the export), and the answer names it; without one, the configured executable runs. Only the configured executable and the executables the person listed (`GODOT_MCP_GODOT_PATHS`, never a project's `.env`) may be named: a call steered by project text must not choose a program. A path that is not absolute, does not exist, is not a file, cannot be run or is not listed is refused before any engine starts, with the fix.
 
 ## 7. Drawbacks & Alternatives
 
@@ -63,3 +65,4 @@ Before these tools an agent could build and run a game but not ship it: presets 
 | 1.0.0 | 2026-11-02 | Agent (magic.spec) | Reality sync after ventilation: written from the export tools as merged in pull request 89, which no specification covered. The two decisions record what the code does (confined output, an existing build file replaced). Promoted to Stable after Post-Update Review. |
 | 1.0.1 | 2026-11-05 | Agent (magic.spec) | The realization specification is in Related Specifications. No requirement changed. |
 | 1.1.0 | 2026-11-27 | Agent (magic.spec) | [ADDED] EX-8 (a smoke run of an exported pack). [MODIFIED] EX-1: a preset's resource filter and file list. Source: pull requests 150 and 151. Stable → RFC → Stable after Post-Update Review. |
+| 1.2.0 | 2026-12-02 | Agent (magic.spec) | [ADDED] EX-9 (an export may run another editor executable, `godot_path`) and its decision. Source: exporting a preset of a custom watchOS engine build. Stable → RFC → Stable after Post-Update Review. |

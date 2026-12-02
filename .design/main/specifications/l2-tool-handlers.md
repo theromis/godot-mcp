@@ -1,6 +1,6 @@
 # Tool Handlers (Rust)
 
-**Version:** 1.22.0
+**Version:** 1.23.0
 **Status:** Stable
 **Layer:** implementation
 **Implements:** l1-tool-catalog.md
@@ -19,9 +19,9 @@ The Rust realization of the tool catalog: the static catalog with input schemas,
 - [l2-lsp-client.md](l2-lsp-client.md) - The language-server tools routed to `tools/code.rs`.
 - [l2-held-stepping.md](l2-held-stepping.md) - The scenario tool routed to `tools/scenario.rs` (§5.8 there).
 - [l1-content-authoring.md](l1-content-authoring.md) - CA-7 to CA-10: the script read and edit tools (§5.4); CA-11: the authoring fallbacks (§5.5); CA-12: project creation (§5.6); CA-14 to CA-17: shaders, import parameters, InputMap actions and deletion (§5.8 to §5.10).
-- [l1-project-export.md](l1-project-export.md) - EX-1 to EX-8: the export tools (§5.12) and the pack run (§5.15).
+- [l1-project-export.md](l1-project-export.md) - EX-1 to EX-9: the export tools (§5.12) and the pack run (§5.15).
 - [l2-content-authoring-tools.md](l2-content-authoring-tools.md) - Where each authoring invariant (CA-1 to CA-21) is kept and tested.
-- [l2-project-export-tools.md](l2-project-export-tools.md) - Where each export invariant (EX-1 to EX-8) is kept and tested.
+- [l2-project-export-tools.md](l2-project-export-tools.md) - Where each export invariant (EX-1 to EX-9) is kept and tested.
 
 ## 1. Motivation
 
@@ -57,7 +57,7 @@ Maps each safety rule of the catalog to the function that enforces it, so a new 
 | TL-16 Cheap and complete catalog | `tool()` returns a draft that becomes a listed tool only through a hint method; `build_catalog` tags every entry with its module and one registry, built once, routes a call by name, so a listed tool without hints or without a handler cannot exist (`every_listed_tool_has_one_owner_that_handles_it`). `the_tool_list_stays_within_its_size_budget` fails when the serialized list passes 97 000 bytes. |
 | CA-20, CA-21 | §5.16 and §5.5; rows in [l2-content-authoring-tools.md](l2-content-authoring-tools.md). |
 | CA-12, CA-14 to CA-17 | Mechanisms in §5.6 and §5.8 to §5.10; the invariant-by-invariant table is [l2-content-authoring-tools.md](l2-content-authoring-tools.md). |
-| EX-1 to EX-8 | Mechanisms in §5.12 and §5.15; the invariant-by-invariant table is [l2-project-export-tools.md](l2-project-export-tools.md). |
+| EX-1 to EX-9 | Mechanisms in §5.12 and §5.15; the invariant-by-invariant table is [l2-project-export-tools.md](l2-project-export-tools.md). |
 
 ## 5. Detailed Design
 
@@ -174,10 +174,11 @@ Answers that a fixed script prints after a marker line, like every engine reply,
 
 ### 5.12 Export Tools
 
-`tools/export.rs` realizes EX-1 to EX-7.
+`tools/export.rs` realizes EX-1 to EX-7 and EX-9.
 
 - **Presets.** `godot_list_export_presets` and `godot_set_export_preset` call `CliRunner::export_presets`: a fixed script edits `export_presets.cfg` with `ConfigFile` in a throw-away project, the request in `res://request.json`. Limits: names 128 characters, fields 4096, at most 128 options; an option value is a string, number or boolean and keeps its stored type. A new preset needs `platform` (the built-in names, or one an export plugin adds); an existing one must match its stored platform. `set` refuses while `editor_has_project` (EX-2). The answer lists `new_options`. `export_filter` (`all_resources`, `scenes`, `resources`, `exclude`, `customized`) and `export_files` (`res://` paths, resolved like any project path, repeats dropped, written as a packed string array; an empty list empties it) are checked before the engine starts; the answer lists `missing_files` (the first 20, with their count) and notes a `scenes` or `resources` filter left with no file.
 - **Export.** `godot_export_project`: `output_file` resolves the output (the preset's `export_path` by default) inside the project and refuses a folder, a path under `.godot/`, an extension of `SOURCE_EXTENSIONS` (`gd`, `tscn`, `scn`, `tres`, `res`, `godot`, `cfg`, `import`, `uid`, `gdshader`, `cs`) and, in pack mode, anything but `.pck` or `.zip`; the folder is created and Godot gets the absolute path, which never starts with `-`. `import_project_within` runs first unless `import` is false or the editor has the project open; then `CliRunner::export_project` runs `--export-pack`, `--export-release` or `--export-debug` with the preset name. The answer quotes up to 40 `ERROR`/`WARNING` lines and the last 12 KiB of each stream; a missing template, no file written or a timeout is an error with that log.
+- **Engine of an export.** `godot_path` is checked by `chosen_godot` before the project is resolved (absolute, so it never starts with `-`; an existing file; executable on Unix; after links are resolved, `GODOT_PATH` or an executable the person listed in `GODOT_MCP_GODOT_PATHS`). A `CliRunner` of that executable then runs the preset listing, the import and the export, and the answer carries `godot_path`; an engine failure names `godot_path` in its hint instead of `GODOT_PATH`. Without it, the server's runner runs as before.
 
 ### 5.13 Addon Update
 
@@ -287,3 +288,4 @@ Answers that a fixed script prints after a marker line, like every engine reply,
 | 1.20.0 | 2026-11-27 | Agent (magic.spec) | [ADDED] §5.15 (pack runs), §5.16 (moving files), §5.17 (overlapping calls), the TL-15, TL-16 and CA-20, CA-21 rows, setting inputs and the load check of a new resource in §5.5, export filters in §5.12. [MODIFIED] Error codes (TL-7), the class check (one cached class list instead of a call per name), the root-name rule, the snapshot and repair of §5.11, the file map and §5.2. Source: pull requests 149 to 153, 157, 178, 181 to 185, 188 to 194. Stable → RFC → Stable after Post-Update Review. |
 | 1.21.0 | 2026-11-27 | Agent (magic.spec) | [MODIFIED] §5.11 steps 3 and 5: cached uids in the snapshot, and the scaled, repeated passes of the binary uid writes. Source: pull requests 147 and 148. Stable → RFC → Stable after Post-Update Review. |
 | 1.22.0 | 2026-11-27 | Agent (magic.spec) | [MODIFIED] §5.16: the move check covers shader tabs. Source: pull request 203. Stable → RFC → Stable after Post-Update Review. |
+| 1.23.0 | 2026-12-02 | Agent (magic.spec) | [ADDED] §5.12 engine of an export (`godot_path`, EX-9). Stable → RFC → Stable after Post-Update Review. |
