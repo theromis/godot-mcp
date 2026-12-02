@@ -7,7 +7,7 @@
 //! `godot --headless --import` so every resource is imported first.
 
 use super::{ToolManager, str_arg};
-use crate::cli_runner::{ExportMode, HeadlessRun};
+use crate::cli_runner::{CliRunner, ExportMode, HeadlessRun};
 use crate::paths::{res_display, resolve_in_project, same_directory};
 use crate::protocol::{Tool, ToolResult};
 use serde_json::{Map, Value, json};
@@ -103,6 +103,7 @@ pub fn catalog() -> Vec<Tool> {
                 "output_path": {"type": "string", "description": "In the project; .pck/.zip for pack. Default: preset export_path."},
                 "import": {"type": "boolean", "description": "Import before exporting. Default true."},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Per step. Default 600; the process tree is killed on timeout."},
+                "godot_path": {"type": "string", "description": "Absolute path of the Godot editor executable for this export (all its steps), e.g. a custom build whose platform GODOT_PATH lacks. Default: GODOT_PATH."},
                 "project_path": project_path
             }),
             &["preset"],
@@ -123,7 +124,7 @@ async fn list(tools: &ToolManager, args: &Value) -> ToolResult {
         Ok(project) => project.dir,
         Err(result) => return result,
     };
-    let answer = match read_presets(tools, &project).await {
+    let answer = match read_presets(&tools.cli, &project).await {
         Ok(answer) => answer,
         Err(result) => return result,
     };
@@ -283,14 +284,47 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT_SECONDS),
     );
+    // A custom engine build (a platform port) exports presets the configured Godot skips, so
+    // the caller may name the executable for this one call; it runs every step of it.
+    let chosen = match str_arg(args, "godot_path").map(chosen_godot).transpose() {
+        Ok(chosen) => chosen,
+        Err(problem) => {
+            return ToolResult::error(
+                problem,
+                &[
+                    "Pass godot_path as the absolute path of a Godot editor executable, such as /path/to/godot/bin/godot.macos.editor.arm64",
+                    "Or leave godot_path out to export with GODOT_PATH",
+                ],
+            );
+        }
+    };
+    let cli = chosen
+        .as_ref()
+        .map_or_else(|| tools.cli.clone(), |path| CliRunner::new(path.clone()));
+    let failed = |error: &crate::error::McpError| match &chosen {
+        None => godot_failed(error),
+        Some(path) => ToolResult::error(
+            error.to_string(),
+            &[&format!(
+                "Verify godot_path ({}) is a working Godot editor executable (exports need the editor build)",
+                path.display()
+            )],
+        ),
+    };
     let project = match tools.resolve_project(args).await {
         Ok(project) => project.dir,
         Err(result) => return result,
     };
 
-    let answer = match read_presets(tools, &project).await {
-        Ok(answer) => answer,
-        Err(result) => return result,
+    let answer = match cli
+        .export_presets(&json!({"action": "list", "file": presets_file(&project)}))
+        .await
+    {
+        Ok(answer) => match str_arg(&answer, "error") {
+            None => answer,
+            Some(code) => return presets_unusable(code, &answer, &project),
+        },
+        Err(error) => return failed(&error),
     };
     if answer.get("file_exists") != Some(&json!(true)) {
         return ToolResult::error(
@@ -365,6 +399,9 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
         "mode": mode_name(mode),
         "output_path": output.display().to_string(),
     });
+    if let Some(path) = &chosen {
+        report["godot_path"] = json!(path.display().to_string());
+    }
 
     let wants_import = args.get("import").and_then(Value::as_bool).unwrap_or(true);
     let editor_imports = wants_import && editor_has_project(tools, &project).await;
@@ -379,9 +416,9 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
             "reason": "the editor has the project open and keeps its imports current"
         });
     } else {
-        let run = match tools.cli.import_project_within(&project, limit).await {
+        let run = match cli.import_project_within(&project, limit).await {
             Ok(run) => readable(run),
-            Err(error) => return godot_failed(&error),
+            Err(error) => return failed(&error),
         };
         report["import"] = import_report(&run);
         if run.timed_out || run.exit_code != Some(0) {
@@ -402,13 +439,12 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
     }
 
     let written_before = modified(&output);
-    let run = match tools
-        .cli
+    let run = match cli
         .export_project(&project, mode, preset_name, &output, limit)
         .await
     {
         Ok(run) => readable(run),
-        Err(error) => return godot_failed(&error),
+        Err(error) => return failed(&error),
     };
     let written_after = modified(&output);
     let size = std::fs::metadata(&output)
@@ -457,6 +493,7 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
     } else if log.contains("doesn't have a matching platform") {
         &[
             "The preset's platform is not available in this Godot build; check platform with godot_list_export_presets",
+            "If only a custom engine build provides the platform, pass that editor executable as godot_path",
         ]
     } else if log.contains("configuration errors") {
         &[
@@ -668,10 +705,9 @@ fn output_file(project: &Path, requested: &str, mode: ExportMode) -> Result<Path
     Ok(std::path::absolute(&output).unwrap_or(output))
 }
 
-async fn read_presets(tools: &ToolManager, project: &Path) -> Result<Value, ToolResult> {
+async fn read_presets(cli: &CliRunner, project: &Path) -> Result<Value, ToolResult> {
     let request = json!({"action": "list", "file": presets_file(project)});
-    let answer = tools
-        .cli
+    let answer = cli
         .export_presets(&request)
         .await
         .map_err(|error| godot_failed(&error))?;
@@ -679,6 +715,35 @@ async fn read_presets(tools: &ToolManager, project: &Path) -> Result<Value, Tool
         None => Ok(answer),
         Some(code) => Err(presets_unusable(code, &answer, project)),
     }
+}
+
+/// The executable `godot_path` names: an absolute path (so it never reads as an engine option)
+/// to an existing file that can be run.
+fn chosen_godot(requested: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(requested);
+    if !path.is_absolute() {
+        return Err(format!(
+            "godot_path {requested:?} is not an absolute path to a Godot executable"
+        ));
+    }
+    let meta = std::fs::metadata(&path).map_err(|err| {
+        format!("godot_path {requested:?} cannot be used: {err}; pass the absolute path of an existing Godot executable")
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "godot_path {requested:?} is not a file; pass the absolute path of the Godot executable itself (on macOS the binary inside the .app, Contents/MacOS/Godot)"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "godot_path {requested:?} is not executable; pass the absolute path of a Godot executable (or make it executable)"
+            ));
+        }
+    }
+    Ok(path)
 }
 
 fn presets_file(project: &Path) -> String {
