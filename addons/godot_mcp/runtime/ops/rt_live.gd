@@ -883,6 +883,9 @@ static func _coerce(value: Variant, expected: int) -> Variant:
             return Color(float(items[0]), float(items[1]), float(items[2]), alpha)
         if expected == TYPE_NIL and items.size() == 2 and (items[0] is float or items[0] is int):
             return Vector2(float(items[0]), float(items[1]))
+        var built_from_numbers: Variant = _numeric_value(expected, items)
+        if built_from_numbers != null:
+            return built_from_numbers
     if value is String and expected == TYPE_STRING_NAME:
         return StringName(value)
     if value is String and expected == TYPE_NODE_PATH:
@@ -900,6 +903,48 @@ static func _coerce(value: Variant, expected: int) -> Variant:
         if built != null:
             return built
     return value
+
+
+## Builds an integer vector, a Vector4, a Quaternion or a Rect2 from a JSON array of numbers, the
+## shape godot_game_get returns for Vector2i and Vector3i, or null when the count is wrong or an
+## item is not a number. An integer type takes only whole numbers: 1.5 is refused, not truncated.
+## Rect2 and Rect2i take [x, y, width, height].
+static func _numeric_value(expected: int, items: Array) -> Variant:
+    var wants_int: bool = expected in [TYPE_VECTOR2I, TYPE_VECTOR3I, TYPE_VECTOR4I, TYPE_RECT2I]
+    var n: Array = []
+    for item: Variant in items:
+        if not (item is int or item is float):
+            return null
+        if wants_int:
+            var whole: Variant = _whole_number(item)
+            if whole == null:
+                return null
+            n.append(whole)
+        else:
+            n.append(float(item))
+    match expected:
+        TYPE_VECTOR2I:
+            if n.size() == 2:
+                return Vector2i(n[0], n[1])
+        TYPE_VECTOR3I:
+            if n.size() == 3:
+                return Vector3i(n[0], n[1], n[2])
+        TYPE_VECTOR4I:
+            if n.size() == 4:
+                return Vector4i(n[0], n[1], n[2], n[3])
+        TYPE_RECT2I:
+            if n.size() == 4:
+                return Rect2i(n[0], n[1], n[2], n[3])
+        TYPE_VECTOR4:
+            if n.size() == 4:
+                return Vector4(n[0], n[1], n[2], n[3])
+        TYPE_QUATERNION:
+            if n.size() == 4:
+                return Quaternion(n[0], n[1], n[2], n[3])
+        TYPE_RECT2:
+            if n.size() == 4:
+                return Rect2(n[0], n[1], n[2], n[3])
+    return null
 
 
 ## The refusal for a value text _coerce would parse that builds an Object or loads a Resource
