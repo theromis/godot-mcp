@@ -36,7 +36,14 @@ const MOUSE_BUTTONS := {
     "left": MOUSE_BUTTON_LEFT,
     "right": MOUSE_BUTTON_RIGHT,
     "middle": MOUSE_BUTTON_MIDDLE,
+    "wheel_up": MOUSE_BUTTON_WHEEL_UP,
+    "wheel_down": MOUSE_BUTTON_WHEEL_DOWN,
+    "wheel_left": MOUSE_BUTTON_WHEEL_LEFT,
+    "wheel_right": MOUSE_BUTTON_WHEEL_RIGHT,
 }
+## Wheel buttons are turned, not held: Godot sends one notch as a press and a release with
+## factor 1 (a trackpad, a Digital Crown and a mouse wheel all arrive this way), so they only tap.
+const WHEEL_BUTTONS: Array[String] = ["wheel_up", "wheel_down", "wheel_left", "wheel_right"]
 const JOY_BUTTONS := {
     "a": JOY_BUTTON_A, "b": JOY_BUTTON_B, "x": JOY_BUTTON_X, "y": JOY_BUTTON_Y,
     "back": JOY_BUTTON_BACK, "start": JOY_BUTTON_START, "guide": JOY_BUTTON_GUIDE,
@@ -1312,6 +1319,8 @@ static func _parse(step: Dictionary, index: int) -> Dictionary:
             var button := str(step.get("button", "left"))
             if kind == "mouse_button" and not MOUSE_BUTTONS.has(button):
                 return R.err(R.BAD_PARAMS, "steps[%d]: unknown mouse button '%s'." % [index, button])
+            if kind == "mouse_button" and button in WHEEL_BUTTONS and phase != "tap":
+                return R.err(R.BAD_PARAMS, "steps[%d]: %s only taps (one wheel notch is a press and a release): leave phase out, and repeat the step for more notches." % [index, button])
             return {"step": {
                 "type": kind, "phase": phase, "x": float(step["x"]), "y": float(step["y"]),
                 "button": button, "index": int(step.get("index", 0)),
@@ -1353,6 +1362,8 @@ static func _parse(step: Dictionary, index: int) -> Dictionary:
             var swipe_button := str(step.get("button", "left"))
             if swipe_pointer == "mouse" and not MOUSE_BUTTONS.has(swipe_button):
                 return R.err(R.BAD_PARAMS, "steps[%d]: unknown mouse button '%s'." % [index, swipe_button])
+            if swipe_pointer == "mouse" and swipe_button in WHEEL_BUTTONS:
+                return R.err(R.BAD_PARAMS, "steps[%d]: a drag cannot hold %s: drag with left, right or middle, and turn the wheel with mouse_button taps." % [index, swipe_button])
             return {"step": {
                 "type": kind, "pointer": swipe_pointer, "button": swipe_button,
                 "index": int(step.get("index", 0)), "frames": swipe_frames,
@@ -1383,6 +1394,8 @@ static func _parse(step: Dictionary, index: int) -> Dictionary:
             var path_button := str(step.get("button", "left"))
             if path_pointer == "mouse" and not MOUSE_BUTTONS.has(path_button):
                 return R.err(R.BAD_PARAMS, "steps[%d]: unknown mouse button '%s'." % [index, path_button])
+            if path_pointer == "mouse" and path_button in WHEEL_BUTTONS:
+                return R.err(R.BAD_PARAMS, "steps[%d]: a drag cannot hold %s: drag with left, right or middle, and turn the wheel with mouse_button taps." % [index, path_button])
             return {"step": {
                 "type": kind, "pointer": path_pointer, "button": path_button,
                 "index": int(step.get("index", 0)), "frames_per_point": per,
@@ -1536,6 +1549,8 @@ static func _mouse_event(index: int, pressed: bool, x: float, y: float) -> void:
     var event := InputEventMouseButton.new()
     event.button_index = index as MouseButton
     event.pressed = pressed
+    if index >= MOUSE_BUTTON_WHEEL_UP and index <= MOUSE_BUTTON_WHEEL_RIGHT:
+        event.factor = 1.0
     var at := _window_point(Vector2(x, y))
     event.position = at
     event.global_position = at

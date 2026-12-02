@@ -196,7 +196,7 @@ fn step_schema() -> Value {
             "text": {"type": "string"},
             "x": {"type": "number"}, "y": {"type": "number"},
             "to_x": {"type": "number"}, "to_y": {"type": "number"},
-            "button": {"type": "string", "description": "Mouse (left, right, middle) or joypad button name."},
+            "button": {"type": "string", "description": "Mouse (left, right, middle; wheel_up, wheel_down, wheel_left, wheel_right: one notch, tap only, not for drags) or joypad button name."},
             "index": {"type": "integer"},
             "pointer": {"type": "string", "enum": ["mouse", "touch"], "description": "click_node, swipe, path, circle: mouse (default) or touch."},
             "node": {"type": "string", "description": "Node path in the game."},
