@@ -4178,6 +4178,150 @@ async fn game_set_parses_a_godot_literal_and_refuses_a_wrong_type_quietly() {
     assert!(!stopped.is_error, "{}", text_of(&stopped));
 }
 
+/// A game whose root holds one variable of each integer vector and four-number type.
+fn integer_vector_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("project");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("scenes")).unwrap();
+    std::fs::write(
+        root.join("project.godot"),
+        "config_version=5\n\n[application]\n\nconfig/name=\"IntegerVectors\"\nrun/main_scene=\"res://scenes/main.tscn\"\nconfig/features=PackedStringArray(\"4.5\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scenes/holder.gd"),
+        r#"extends Node
+var cell := Vector2i.ZERO
+var voxel := Vector3i.ZERO
+var quad := Vector4i.ZERO
+var area := Rect2i()
+var mix := Vector4.ZERO
+var turn := Quaternion.IDENTITY
+var box := Rect2()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scenes/main.tscn"),
+        "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://scenes/holder.gd\" id=\"1\"]\n\n[node name=\"Holder\" type=\"Node\"]\nscript = ExtResource(\"1\")\n",
+    )
+    .unwrap();
+    dir
+}
+
+/// A JSON array sets a Vector2i (the shape godot_game_get returns for it), as well as the other
+/// integer vectors, Rect2i, Vector4, Quaternion and Rect2. This covers the root window's
+/// content_scale_size. A fraction for an integer type, a wrong count or a non-number is refused
+/// and changes nothing.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn game_set_takes_arrays_for_integer_vectors_and_rects() {
+    let _ = IGNORE;
+    let project = integer_vector_project();
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({
+            "project_path": project.path(),
+            "scene": "res://scenes/main.tscn",
+            "mode": "process",
+            "headless": true
+        }),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+
+    let scaled = call(
+        &tools,
+        "godot_game_set",
+        json!({"run_id": run_id, "path": "/root", "properties": {"content_scale_size": [1080, 1320]}}),
+    )
+    .await;
+    assert!(!scaled.is_error, "{}", text_of(&scaled));
+    let window = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "/root", "properties": ["content_scale_size"]}),
+    )
+    .await;
+    assert_eq!(
+        json_of(&window)["properties"]["content_scale_size"],
+        json!([1080, 1320]),
+        "{}",
+        text_of(&window)
+    );
+
+    let set = call(
+        &tools,
+        "godot_game_set",
+        json!({
+            "run_id": run_id,
+            "path": ".",
+            "properties": {
+                "cell": [396, 484],
+                "voxel": [1, -2, 3.0],
+                "quad": [1, 2, 3, 4],
+                "area": [10, 20, 30, 40],
+                "mix": [0.5, 1, 1.5, 2],
+                "turn": [0, 0, 0, 1],
+                "box": [1.5, 2, 3, 4.5]
+            }
+        }),
+    )
+    .await;
+    assert!(!set.is_error, "{}", text_of(&set));
+    let read = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": ".", "properties": ["cell", "voxel", "quad", "area"]}),
+    )
+    .await;
+    let properties = &json_of(&read)["properties"];
+    assert_eq!(properties["cell"], json!([396, 484]), "{properties}");
+    assert_eq!(properties["voxel"], json!([1, -2, 3]), "{properties}");
+    let quad = properties["quad"].to_string();
+    assert!(quad.contains("1, 2, 3, 4"), "{quad}");
+    let area = properties["area"].to_string();
+    assert!(area.contains("10, 20") && area.contains("30, 40"), "{area}");
+
+    for refused in [
+        json!({"cell": [1.5, 2]}),
+        json!({"cell": [1, 2, 3]}),
+        json!({"cell": ["1", "2"]}),
+        json!({"area": [1, 2, 3]}),
+    ] {
+        let answer = call(
+            &tools,
+            "godot_game_set",
+            json!({"run_id": run_id, "path": ".", "properties": refused}),
+        )
+        .await;
+        assert!(answer.is_error, "{refused}: {}", text_of(&answer));
+        assert!(
+            text_of(&answer).contains("Nothing was changed"),
+            "{}",
+            text_of(&answer)
+        );
+    }
+    let after = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": ".", "properties": ["cell", "area"]}),
+    )
+    .await;
+    assert_eq!(
+        json_of(&after)["properties"]["cell"],
+        json!([396, 484]),
+        "{}",
+        text_of(&after)
+    );
+
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+}
+
 /// A game whose root holds an Array, a Dictionary and a Vector3, with methods that take them and
 /// one that counts the nodes outside the tree.
 fn container_project() -> tempfile::TempDir {
