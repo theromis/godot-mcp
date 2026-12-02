@@ -11,6 +11,7 @@ The server reads its settings from CLI flags, the environment (e.g. the MCP clie
 | `GODOT_CONSOLE_PATH` | `--godot-console-path` | | Windows console wrapper. Unused by the server; the editor end-to-end tests use it for editor logs. |
 | `GODOT_MCP_FEEDBACK` | `--feedback` | `full` | Feedback channel for the maintainers: `off`, `draft` (the AI can write a report but never send one) or `full`. A value the server does not recognize gives `draft`. See [Feedback](tools.md#feedback-to-the-maintainers). |
 | `GODOT_MCP_MOVIE_DIR` | `--movie-dir` | | A folder outside the project that Movie Maker recordings (`godot_run_project` `movie`) may be written to. Without it, a recording must go inside the project. |
+| `GODOT_MCP_GODOT_PATHS` | `--godot-paths` | | More Godot editor executables that `godot_export_project` may run when a call names one in `godot_path` (a custom engine build), separated as `PATH` is: `:` on macOS and Linux, `;` on Windows. Only these and `GODOT_PATH` can be chosen. |
 | `GODOT_MCP_GH_PATH` | `--gh-path` | `gh` on `PATH` | The [GitHub CLI](https://cli.github.com) used when you let the AI submit a report. Set it when your MCP client does not see `gh` on its `PATH`. |
 
 An empty value counts as "not set", so placeholders in a copied `.env.example` or an MCP client's `env` block are harmless.
@@ -26,7 +27,7 @@ The server reads two settings files at start-up, both in the `.env` format of [.
 
 Your settings file wins over the project's `.env`.
 
-An MCP client usually starts the server in your project, so the working directory's `.env` belongs to whoever wrote the project, for example a repository you cloned. It cannot choose the programs the server runs (`GODOT_PATH`, `GODOT_CONSOLE_PATH`, `GODOT_MCP_GH_PATH`), the bridge token (`GODOT_MCP_TOKEN`) or a folder outside the project to write to (`GODOT_MCP_MOVIE_DIR`). Put those in your settings file or in the MCP client's `env` block.
+An MCP client usually starts the server in your project, so the working directory's `.env` belongs to whoever wrote the project, for example a repository you cloned. It cannot choose the programs the server runs (`GODOT_PATH`, `GODOT_CONSOLE_PATH`, `GODOT_MCP_GODOT_PATHS`, `GODOT_MCP_GH_PATH`), the bridge token (`GODOT_MCP_TOKEN`) or a folder outside the project to write to (`GODOT_MCP_MOVIE_DIR`). Put those in your settings file or in the MCP client's `env` block.
 
 Neither file can set a variable the server does not read, such as `PATH`, `LD_PRELOAD` or `DYLD_INSERT_LIBRARIES`, so no file can change the environment of the Godot or `gh` processes the server starts. The server ignores such keys and names them in a warning on stderr, together with the file to use instead.
 

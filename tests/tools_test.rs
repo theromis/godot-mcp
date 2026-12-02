@@ -6362,7 +6362,18 @@ async fn an_export_runs_the_godot_executable_named_by_godot_path() {
         "printf 'GDPC0123456789' > \"$out\"",
     );
     let cwd = tempfile::tempdir().expect("working dir");
-    let result = manager_in(cwd.path(), default_godot)
+    // The person lists the custom build next to another executable, separated as PATH is.
+    let listed = std::env::join_paths([cwd.path().join("other_godot"), custom_godot.clone()])
+        .expect("join paths");
+    let tools = Arc::new(
+        ToolManager::new(
+            BridgeClient::new(free_port()),
+            CliRunner::new(default_godot),
+        )
+        .with_working_dir(cwd.path().to_path_buf())
+        .with_godot_paths(Some(PathBuf::from(listed))),
+    );
+    let result = tools
         .call_tool(
             "godot_export_project",
             json!({
@@ -6431,6 +6442,70 @@ async fn a_godot_path_that_is_not_an_absolute_executable_is_refused_before_godot
         );
     }
     assert!(!calls.exists(), "no Godot ran: the default one either");
+}
+
+/// An executable the person did not list in GODOT_MCP_GODOT_PATHS is refused before anything
+/// runs, even when it is a working Godot: a call steered by text in a project must not choose
+/// the programs the server runs. A link to a listed executable is that executable.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_godot_path_the_person_did_not_allow_is_refused_before_godot_runs() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, calls) = exporting_godot(engine.path(), ONE_PRESET, "exit 1");
+    let other = tempfile::tempdir().expect("other engine dir");
+    let (unlisted, unlisted_calls) = exporting_godot(
+        other.path(),
+        ONE_PRESET,
+        "printf 'GDPC0123456789' > \"$out\"",
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    let tools = manager_in(cwd.path(), godot.clone());
+    let result = Arc::clone(&tools)
+        .call_tool(
+            "godot_export_project",
+            json!({
+                "preset": "Data",
+                "project_path": project.path(),
+                "godot_path": unlisted,
+            }),
+        )
+        .await;
+    assert!(result.is_error, "{}", text(&result));
+    let message = text(&result);
+    assert!(
+        message.contains("not one of the Godot executables"),
+        "{message}"
+    );
+    assert!(
+        message.contains("GODOT_MCP_GODOT_PATHS"),
+        "names the setting: {message}"
+    );
+    assert!(!calls.exists(), "GODOT_PATH did not run");
+    assert!(
+        !unlisted_calls.exists(),
+        "the unlisted executable did not run"
+    );
+
+    // GODOT_PATH itself, named through a link, is always allowed.
+    let link = cwd.path().join("godot_link");
+    std::os::unix::fs::symlink(&godot, &link).expect("link");
+    let through_link = tools
+        .call_tool(
+            "godot_export_project",
+            json!({
+                "preset": "Data",
+                "project_path": project.path(),
+                "godot_path": link,
+            }),
+        )
+        .await;
+    assert!(
+        !text(&through_link).contains("not one of the Godot executables"),
+        "{}",
+        text(&through_link)
+    );
+    assert!(calls.exists(), "GODOT_PATH ran through the link");
 }
 
 #[cfg(unix)]
