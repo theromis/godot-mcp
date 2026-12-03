@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "godot-mcp"
-version = "0.16.2-dev"
+version = "0.17.0"
 dependencies = [
  "clap",
  "dotenvy",

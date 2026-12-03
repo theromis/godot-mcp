@@ -8,6 +8,23 @@ Releases 0.5.1 to 0.15.0 were built once per Godot version, from the branches `g
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-03
+
+Many files' import parameters change with one reimport, an export can run a custom engine build, `godot_run_output` lists what the debugger's Errors tab counts, and the game takes mouse wheel notches. Update the addon together with the server (`godot_update_addon`, `restart_editor: true` while the editor has the project open): the Errors list of a game started with Play, the wheel and the new `godot_game_set` values come from the addon.
+
+### Added
+
+- `godot_set_import_params` changes many files at once: `paths` (files, folders or patterns such as `res://art/**/*.png`), or a folder or a pattern as `path`, applies the same `params`, `copy_from` and `importer` to every matched imported file and reimports them together. The answer gives counts, failures and `changed_paths` instead of each file's parameters. Nothing is written when nothing matches, a matched file has no `.import` yet, the files have different importers and `importer` is not given, or `importer` or `copy_from` does not fit a file.
+- `godot_export_project` `godot_path` runs one export (the preset list, the import and the export) with another Godot editor executable, such as a custom engine build for a platform the official editor lacks. It can name only `GODOT_PATH` or an executable you list in the new setting `GODOT_MCP_GODOT_PATHS` (`--godot-paths`), which your settings file or the MCP client's `env` block can set and a project's `.env` cannot. See [docs/configuration.md](docs/configuration.md).
+- `godot_run_output` carries `debugger_errors`: the warnings and errors the game sent to its debugger, as the editor's Debugger > Errors tab lists them, identical ones grouped with a count, with file, line and stack. It holds what the printed lines miss: engine warnings raised before the godot-mcp runtime started and the GDScript analyzer's warnings. For a game started with Play the editor keeps the list of the last game after it ends.
+- `godot_game_input` turns the mouse wheel: a `mouse_button` or `click` step with `button` `wheel_up`, `wheel_down`, `wheel_left` or `wheel_right` sends one notch. A wheel button only taps; `phase` `press` or `release` and a drag holding it are refused.
+
+### Fixed
+
+- `godot_game_set` takes a JSON array for a `Vector2i`, `Vector3i`, `Vector4i`, `Rect2i`, `Vector4`, `Quaternion` or `Rect2` (`[x, y, width, height]`), the shape `godot_game_get` returns. It was refused as an Array. An integer type takes whole numbers only: 1.5 is refused, not cut.
+- `godot_set_project_setting` no longer writes `project.godot` behind an editor this server launched that has not connected yet, for example right after `godot_update_addon` with `restart_editor: true`, which then saved its own settings over the change. The call waits up to 30 seconds for that editor and goes through it, or changes nothing and says why.
+- `godot_set_project_setting` with `remove` or `value_text` on an editor whose addon predates them says that the addon is older and nothing changed, instead of refusing a missing value.
+
 ## [0.16.1] - 2026-11-27
 
 A security release: update the server and the addon together (`godot_update_addon`, `restart_editor: true` while the editor has the project open). Every earlier release is affected. The problems were reported and fixed by theromis.
@@ -480,7 +497,8 @@ part of every release), and note the behaviour changes below.
   property operations, viewport capture), headless CLI fallback for version, script validation
   and launching the editor.
 
-[Unreleased]: https://github.com/zeegzoog/godot-mcp/compare/v0.16.1...master
+[Unreleased]: https://github.com/zeegzoog/godot-mcp/compare/v0.17.0...master
+[0.17.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/zeegzoog/godot-mcp/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.15.0...v0.16.0
 [0.4.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.3.0...v0.4.0
