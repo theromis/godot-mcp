@@ -6576,6 +6576,8 @@ async fn an_export_that_writes_no_file_is_an_error() {
     assert!(text(&result).contains("wrote no file"), "{}", text(&result));
 }
 
+/// Presets of the Apple platforms whose exports write folders: a macOS .app and an iOS Xcode project.
+#[cfg(unix)]
 const APPLE_PRESETS: &str = r#"GODOT_MCP_PRESETS={"file_exists":true,"presets":[{"index":0,"name":"Mac","platform":"macOS","export_path":"build/mac/Game.app","options":{}},{"index":1,"name":"Phone","platform":"iOS","export_path":"build/ios/Game.ipa","options":{"application/export_project_only":true}}]}"#;
 
 #[cfg(unix)]
