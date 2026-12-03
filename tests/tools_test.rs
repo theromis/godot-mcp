@@ -6576,6 +6576,119 @@ async fn an_export_that_writes_no_file_is_an_error() {
     assert!(text(&result).contains("wrote no file"), "{}", text(&result));
 }
 
+const APPLE_PRESETS: &str = r#"GODOT_MCP_PRESETS={"file_exists":true,"presets":[{"index":0,"name":"Mac","platform":"macOS","export_path":"build/mac/Game.app","options":{}},{"index":1,"name":"Phone","platform":"iOS","export_path":"build/ios/Game.ipa","options":{"application/export_project_only":true}}]}"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_macos_export_to_an_app_bundle_reports_the_bundle() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, _) = exporting_godot(
+        engine.path(),
+        APPLE_PRESETS,
+        "rm -rf \"$out/Contents\"; mkdir -p \"$out/Contents/MacOS\" && printf '<plist/>' > \"$out/Contents/Info.plist\" && printf 'BIN' > \"$out/Contents/MacOS/Game\" && ln -s MacOS/Game \"$out/Contents/link\"",
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    let manager = manager_in(cwd.path(), godot);
+    for attempt in ["first export", "export over the existing bundle"] {
+        let result = manager
+            .clone()
+            .call_tool(
+                "godot_export_project",
+                json!({"preset": "Mac", "mode": "release", "project_path": project.path()}),
+            )
+            .await;
+        assert!(!result.is_error, "{attempt}: {}", text(&result));
+        let report: Value = serde_json::from_str(&text(&result)).expect("JSON report");
+        assert_eq!(report["ok"], true, "{attempt}");
+        assert_eq!(report["output_kind"], "app_bundle", "{attempt}");
+        assert_eq!(
+            report["size_bytes"], 11,
+            "{attempt}: files only, links not followed"
+        );
+        // Directory mtimes have one-second resolution on some file systems.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_bundle_without_info_plist_is_an_error() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, _) = exporting_godot(
+        engine.path(),
+        APPLE_PRESETS,
+        "mkdir -p \"$out/Contents/MacOS\" && printf 'BIN' > \"$out/Contents/MacOS/Game\"",
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    let result = manager_in(cwd.path(), godot)
+        .call_tool(
+            "godot_export_project",
+            json!({"preset": "Mac", "mode": "release", "project_path": project.path()}),
+        )
+        .await;
+    assert!(result.is_error);
+    assert!(
+        text(&result).contains("Contents/Info.plist"),
+        "{}",
+        text(&result)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stale_app_bundle_is_not_taken_for_a_new_export() {
+    let project = project_dir();
+    let bundle = project.path().join("build/mac/Game.app/Contents");
+    std::fs::create_dir_all(&bundle).expect("old bundle");
+    std::fs::write(bundle.join("Info.plist"), "<plist/>").expect("old plist");
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, _) = exporting_godot(engine.path(), APPLE_PRESETS, "exit 0");
+    let cwd = tempfile::tempdir().expect("working dir");
+    let result = manager_in(cwd.path(), godot)
+        .call_tool(
+            "godot_export_project",
+            json!({"preset": "Mac", "mode": "release", "project_path": project.path()}),
+        )
+        .await;
+    assert!(result.is_error);
+    assert!(text(&result).contains("wrote no file"), "{}", text(&result));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_ios_project_only_export_reports_the_xcode_project() {
+    let project = project_dir();
+    // A package from an earlier full export stays next to the new project.
+    std::fs::create_dir_all(project.path().join("build/ios")).expect("ios folder");
+    std::fs::write(project.path().join("build/ios/Game.ipa"), "old").expect("old package");
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, _) = exporting_godot(
+        engine.path(),
+        APPLE_PRESETS,
+        "d=$(dirname \"$out\"); mkdir -p \"$d/Game.xcodeproj\" \"$d/Game\" && printf 'pbx' > \"$d/Game.xcodeproj/project.pbxproj\" && printf 'PCK' > \"$d/Game/Game.pck\"",
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    let result = manager_in(cwd.path(), godot)
+        .call_tool(
+            "godot_export_project",
+            json!({"preset": "Phone", "mode": "release", "project_path": project.path()}),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    let report: Value = serde_json::from_str(&text(&result)).expect("JSON report");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["output_kind"], "xcode_project");
+    assert!(
+        report["xcode_project"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("build/ios/Game.xcodeproj")),
+        "{report}"
+    );
+    assert_eq!(report["size_bytes"], 3);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn export_outputs_and_preset_names_are_checked_before_godot_runs() {
