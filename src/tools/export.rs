@@ -96,7 +96,7 @@ pub fn catalog() -> Vec<Tool> {
         ).destructive_idempotent(),
         super::tool(
             EXPORT,
-            "Exports headless with a preset: pack (.pck/.zip data, no template), release or debug (need export templates or custom_template options). Imports first unless import is false or the editor has the project open. Returns ok, path, size_bytes, exit code, duration, ERROR/WARNING lines, log tail; a missing preset or template, failed import, no file or timeout is an error. output_path must be in the project (folder created, file replaced). Runs alone in the project: waits for godot_run_script calls there.",
+            "Exports headless with a preset: pack (.pck/.zip data, no template), release or debug (need export templates or custom_template options). Imports first unless import is false or the editor has the project open. Returns ok, path, size_bytes, exit code, duration, ERROR/WARNING lines, log tail; a missing preset or template, failed import, no output or timeout is an error. output_path must be in the project (folder created, file replaced); a macOS .app path is the bundle folder, an iOS/visionOS project-only export reports its .xcodeproj (output_kind). Runs alone in the project: waits for godot_run_script calls there.",
             json!({
                 "preset": {"type": "string", "description": "Preset name (godot_list_export_presets)."},
                 "mode": {"type": "string", "enum": ["pack", "release", "debug"], "description": "pack (default): data only. release/debug: the game, with an export template."},
@@ -435,7 +435,10 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
         }
     }
 
-    let written_before = modified(&output);
+    let written_before: Vec<(PathBuf, Option<SystemTime>)> = export_outputs(&output, &platform)
+        .into_iter()
+        .map(|out| (out.path, out.newest))
+        .collect();
     let run = match cli
         .export_project(&project, mode, preset_name, &output, limit)
         .await
@@ -443,12 +446,27 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
         Ok(run) => readable(run),
         Err(error) => return failed(&error),
     };
-    let written_after = modified(&output);
-    let size = std::fs::metadata(&output)
-        .ok()
-        .filter(|meta| meta.is_file())
-        .map(|meta| meta.len());
-    let fresh = written_after.is_some() && written_after != written_before;
+    // The first output the export wrote or rewrote, else the first one there.
+    let mut candidates = export_outputs(&output, &platform);
+    let is_fresh = |out: &ExportOutput| {
+        out.newest.is_some()
+            && !written_before
+                .iter()
+                .any(|(path, newest)| *path == out.path && *newest == out.newest)
+    };
+    let written = match candidates.iter().position(is_fresh) {
+        Some(index) => Some(candidates.swap_remove(index)),
+        None => candidates.into_iter().next(),
+    };
+    let fresh = written.as_ref().is_some_and(is_fresh);
+    let size = written.as_ref().map(|out| out.size);
+    let complete = written.as_ref().is_some_and(|out| out.complete);
+    if let Some(out) = written.as_ref().filter(|out| out.kind != "file") {
+        report["output_kind"] = json!(out.kind);
+        if out.path != output {
+            report[out.kind] = json!(out.path.display().to_string());
+        }
+    }
     let errors = messages(&run, "ERROR:");
     report["exit_code"] = json!(run.exit_code);
     report["timed_out"] = json!(run.timed_out);
@@ -459,7 +477,8 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
     report["log"] = json!(tail(&run.stdout));
     report["stderr"] = json!(tail(&run.stderr));
 
-    let ok = !run.timed_out && run.exit_code == Some(0) && fresh && size.unwrap_or(0) > 0;
+    let ok =
+        !run.timed_out && run.exit_code == Some(0) && fresh && complete && size.unwrap_or(0) > 0;
     report["ok"] = json!(ok);
     if ok {
         return ToolResult::text(serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -475,6 +494,17 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
         format!(
             "The export with preset {preset_name:?} failed (exit code {})",
             exit_text(run.exit_code)
+        )
+    } else if let Some(out) = written.as_ref().filter(|out| fresh && !out.complete) {
+        format!(
+            "Godot reported no error, but the export with preset {preset_name:?} wrote an incomplete {} at {}: it has no {}",
+            out.kind.replace('_', " "),
+            res_display(&project, &out.path),
+            if out.kind == "app_bundle" {
+                "Contents/Info.plist"
+            } else {
+                "project.pbxproj"
+            }
         )
     } else {
         format!(
@@ -669,7 +699,8 @@ pub(super) fn is_option_key(key: &str) -> bool {
 fn output_file(project: &Path, requested: &str, mode: ExportMode) -> Result<PathBuf, String> {
     let output = resolve_in_project(project, requested)?;
     let relative = output.strip_prefix(project).unwrap_or(&output);
-    if relative.as_os_str().is_empty() || output.is_dir() {
+    // A macOS export to a path ending in .app writes the bundle folder, and replaces it.
+    if relative.as_os_str().is_empty() || (output.is_dir() && !is_app_bundle(&output)) {
         return Err(format!(
             "output_path {requested:?} is a folder; name the file to write, such as build/game.pck"
         ));
@@ -938,8 +969,109 @@ pub(super) fn tail(text: &str) -> String {
     format!("[...]\n{rest}")
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
+/// What an export left: the output file, or the folder Godot writes in its place.
+struct ExportOutput {
+    path: PathBuf,
+    /// `file`, `app_bundle` (a macOS export to a `.app` path), `folder`, or `xcode_project`
+    /// (an iOS, visionOS or watchOS export with `application/export_project_only`, or made on a
+    /// host without Xcode: Godot leaves `<stem>.xcodeproj` next to the output and no package).
+    kind: &'static str,
+    /// The newest modification time in it, which an export moves forward.
+    newest: Option<SystemTime>,
+    /// The bytes of its regular files; links are not followed.
+    size: u64,
+    /// A bundle has `Contents/Info.plist`, an Xcode project `project.pbxproj`.
+    complete: bool,
+}
+
+/// Platforms whose export builds an Xcode project first (Godot's Apple embedded exporter).
+const XCODE_PLATFORMS: &[&str] = &["iOS", "visionOS", "watchOS"];
+/// Entries an output folder is walked through at most, so a huge tree cannot stall the answer.
+const MAX_OUTPUT_ENTRIES: usize = 500_000;
+
+/// The outputs an export may have left, the requested path first.
+fn export_outputs(output: &Path, platform: &str) -> Vec<ExportOutput> {
+    let mut found = Vec::new();
+    let meta = std::fs::symlink_metadata(output).ok();
+    if let Some(meta) = meta.as_ref().filter(|meta| meta.is_file()) {
+        found.push(ExportOutput {
+            path: output.to_path_buf(),
+            kind: "file",
+            newest: meta.modified().ok(),
+            size: meta.len(),
+            complete: true,
+        });
+    } else if meta.is_some_and(|meta| meta.is_dir()) {
+        let bundle = is_app_bundle(output);
+        let (newest, size) = folder_stats(output);
+        found.push(ExportOutput {
+            path: output.to_path_buf(),
+            kind: if bundle { "app_bundle" } else { "folder" },
+            newest,
+            size,
+            complete: !bundle || output.join("Contents/Info.plist").is_file(),
+        });
+    }
+    let stem = output.file_stem().and_then(|stem| stem.to_str());
+    if let Some(stem) = stem
+        && XCODE_PLATFORMS
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(platform))
+    {
+        let project = output.with_file_name(format!("{stem}.xcodeproj"));
+        if project != output && std::fs::symlink_metadata(&project).is_ok_and(|meta| meta.is_dir())
+        {
+            let (newest, size) = folder_stats(&project);
+            let complete = project.join("project.pbxproj").is_file();
+            found.push(ExportOutput {
+                path: project,
+                kind: "xcode_project",
+                newest,
+                size,
+                complete,
+            });
+        }
+    }
+    found
+}
+
+fn is_app_bundle(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+}
+
+/// The newest modification time and the total size of the regular files under `root`,
+/// without following links.
+fn folder_stats(root: &Path) -> (Option<SystemTime>, u64) {
+    let mut newest = std::fs::symlink_metadata(root)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let mut size = 0u64;
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_OUTPUT_ENTRIES {
+                return (newest, size);
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if let Ok(time) = meta.modified() {
+                newest = newest.max(Some(time));
+            }
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() {
+                size = size.saturating_add(meta.len());
+            }
+        }
+    }
+    (newest, size)
 }
 
 pub(super) fn exit_text(code: Option<i32>) -> String {
