@@ -109,8 +109,35 @@ fn screenshot_note(value: &Value, width: u32, height: u32, source: &str) -> Stri
     }
     append_baseline(&mut note, value);
     append_render(&mut note, value, frames);
+    append_uniform(&mut note, value);
     append_aim(&mut note, value);
     note
+}
+
+/// A warning when the image is nearly one colour: a black or empty picture is easy to take for
+/// a real one. An aimed capture names what to check about the temporary camera.
+fn append_uniform(note: &mut String, value: &Value) {
+    let Some(uniform) = value.get("uniform").filter(|item| item.is_object()) else {
+        return;
+    };
+    let share = uniform.get("share").and_then(Value::as_f64).unwrap_or(1.0);
+    let colour = uniform
+        .get("colour")
+        .and_then(Value::as_str)
+        .unwrap_or("one colour");
+    note.push_str(&format!(
+        ". NEARLY ONE COLOUR: {:.0}% of the sampled pixels are about {colour}, so the image may show nothing of the scene",
+        share * 100.0
+    ));
+    if value.get("aim").is_some_and(Value::is_object) {
+        note.push_str(
+            ". Check the aim below: position and forward (is the camera inside a wall or looking at empty sky?), up, and whether the point is within the copied camera's near and far; or capture without aim to compare",
+        );
+    } else {
+        note.push_str(
+            ". If the game should show something here, check that the scene has loaded and the right camera is current (godot_game_tree), then capture again",
+        );
+    }
 }
 
 /// Where the temporary camera of an aimed capture stood, as the runtime reported it, on a line
@@ -407,6 +434,36 @@ mod tests {
         assert_eq!(parsed["position"], json!([30, 6.5, 8]));
         let plain = screenshot_note(&json!({"frames": 1}), 32, 16, "main window");
         assert!(!plain.contains("Aim"), "{plain}");
+    }
+
+    #[test]
+    fn a_nearly_uniform_screenshot_is_flagged_before_the_aim_line() {
+        let aimed = screenshot_note(
+            &json!({
+                "frames": 1,
+                "uniform": {"share": 0.995, "colour": "#000000", "samples": 4096},
+                "aim": {"mode": "look_at", "position": [0, 0, 0]}
+            }),
+            32,
+            16,
+            "aim camera",
+        );
+        let (first, aim) = aimed.split_once('\n').expect("the aim is on its own line");
+        assert!(first.contains("NEARLY ONE COLOUR: 100%"), "{first}");
+        assert!(first.contains("#000000"), "{first}");
+        assert!(first.contains("near and far"), "{first}");
+        let (_, raw) = aim.split_once("Aim: ").expect("Aim: label");
+        assert!(serde_json::from_str::<Value>(raw).is_ok(), "{raw}");
+        let plain = screenshot_note(
+            &json!({"frames": 1, "uniform": {"share": 0.98, "colour": "#4d4d4d"}}),
+            32,
+            16,
+            "main window",
+        );
+        assert!(plain.contains("NEARLY ONE COLOUR: 98%"), "{plain}");
+        assert!(plain.contains("godot_game_tree"), "{plain}");
+        let varied = screenshot_note(&json!({"frames": 1}), 32, 16, "main window");
+        assert!(!varied.contains("ONE COLOUR"), "{varied}");
     }
 
     #[test]

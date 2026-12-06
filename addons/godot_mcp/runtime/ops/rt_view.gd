@@ -14,6 +14,11 @@ const MAX_BASELINES := 8
 const MAX_BASELINE_PIXELS := 512 * 512
 ## Pixels a comparison looks at one by one, on the game's main thread (about 10 ms).
 const MEASURE_PIXELS := 65536
+## A frame whose most common colour covers at least this share of the sampled pixels is reported
+## as nearly one colour: a black or empty picture is easy to take for a real one.
+const UNIFORM_SHARE := 0.98
+## Samples a side when measuring that share.
+const UNIFORM_GRID := 64
 ## The lens an aimed copy may be given: orthographic size in metres, perspective fov in degrees.
 const AIM_SIZE_MIN := 0.001
 const AIM_SIZE_MAX := 10000.0
@@ -274,7 +279,42 @@ static func _compose(state: Dictionary) -> Dictionary:
     var aim: Dictionary = state.get("aim", {})
     if not aim.is_empty():
         body["aim"] = aim
+    var uniform := _uniformity(last)
+    if float(uniform["share"]) >= UNIFORM_SHARE:
+        body["uniform"] = uniform
     return R.ok(body)
+
+
+## How much of a frame is one colour: the share of a sample grid whose colour falls in the most
+## common bucket (16 levels a channel), and that bucket's mean colour as #rrggbb.
+static func _uniformity(image: Image) -> Dictionary:
+    var size := image.get_size()
+    var step_x := maxi(1, int(ceil(float(size.x) / float(UNIFORM_GRID))))
+    var step_y := maxi(1, int(ceil(float(size.y) / float(UNIFORM_GRID))))
+    var counts := {}
+    var sums := {}
+    var total := 0
+    for y in range(0, size.y, step_y):
+        for x in range(0, size.x, step_x):
+            var colour := image.get_pixel(x, y)
+            var key := (colour.r8 >> 4) << 8 | (colour.g8 >> 4) << 4 | (colour.b8 >> 4)
+            counts[key] = int(counts.get(key, 0)) + 1
+            sums[key] = (sums.get(key, Vector3.ZERO) as Vector3) + Vector3(colour.r, colour.g, colour.b)
+            total += 1
+    var best := -1
+    var best_count := 0
+    for key: int in counts.keys():
+        if int(counts[key]) > best_count:
+            best = key
+            best_count = int(counts[key])
+    if total == 0 or best < 0:
+        return {"share": 0.0, "colour": "", "samples": 0}
+    var mean: Vector3 = (sums[best] as Vector3) / float(best_count)
+    return {
+        "share": snappedf(float(best_count) / float(total), 0.001),
+        "colour": "#" + Color(mean.x, mean.y, mean.z).to_html(false),
+        "samples": total,
+    }
 
 
 ## Which path produced the frames: the window's own drawing, a frame the capture drew itself
@@ -696,11 +736,13 @@ static func _aim(rt: Node, params: Dictionary) -> Dictionary:
     if lens is String:
         return R.err(R.BAD_PARAMS, lens)
     var up := Vector3.UP
+    var up_from := "default"
     if aim.has("up"):
         var given_up: Variant = _vector3(aim.get("up"))
         if given_up == null or (given_up as Vector3).is_zero_approx():
             return R.err(R.BAD_PARAMS, "aim.up must be a non-zero [x, y, z].")
         up = (given_up as Vector3).normalized()
+        up_from = "given"
     var source: Camera3D = null
     var camera_path := str(params.get("camera", "")).strip_edges()
     if not camera_path.is_empty():
@@ -732,6 +774,12 @@ static func _aim(rt: Node, params: Dictionary) -> Dictionary:
         report["at"] = _vec(point)
         report["distance"] = snappedf(float(distance), 0.0001)
     else:
+        if up_from != "given":
+            # The world's up is against its gravity: a game with +Z up keeps its pictures upright.
+            var gravity_up: Variant = _gravity_up(world)
+            if gravity_up != null:
+                up = gravity_up
+                up_from = "gravity"
         var eye: Vector3 = position
         var target: Vector3 = look_at
         if eye.is_equal_approx(target):
@@ -742,6 +790,8 @@ static func _aim(rt: Node, params: Dictionary) -> Dictionary:
             up = Vector3.FORWARD if absf(direction.dot(Vector3.FORWARD)) < 0.999 else Vector3.RIGHT
             report["up_replaced"] = _vec(up)
         transform = Transform3D(Basis.looking_at(direction, up), eye)
+        report["up"] = _vec(up)
+        report["up_from"] = up_from
         report["mode"] = "look_at"
         report["look_at"] = _vec(target)
         report["distance"] = snappedf(eye.distance_to(target), 0.0001)
@@ -802,6 +852,19 @@ static func _aim(rt: Node, params: Dictionary) -> Dictionary:
     report["aspect_axis"] = "height" if camera.keep_aspect == Camera3D.KEEP_HEIGHT else "width"
     report["image_centre"] = "the aimed point is the centre pixel of the returned image"
     return {"viewport": viewport, "label": "aim camera", "aim_viewport": viewport, "aim": report}
+
+
+## The up direction of a 3D world: against the gravity of its physics space, else against the
+## project's default gravity; null when neither has a direction.
+static func _gravity_up(world: World3D) -> Variant:
+    var gravity: Variant = null
+    if world.space.is_valid():
+        gravity = PhysicsServer3D.area_get_param(world.space, PhysicsServer3D.AREA_PARAM_GRAVITY_VECTOR)
+    if not gravity is Vector3 or (gravity as Vector3).is_zero_approx():
+        gravity = ProjectSettings.get_setting("physics/3d/default_gravity_vector", Vector3.DOWN)
+    if not gravity is Vector3 or (gravity as Vector3).is_zero_approx():
+        return null
+    return -(gravity as Vector3).normalized()
 
 
 ## The lens override of an aim: {} when neither size nor fov is given, {projection, size} or
