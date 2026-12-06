@@ -1362,13 +1362,14 @@ fn wait_for_override_lock(path: PathBuf) -> OverrideLock {
     }
 }
 
-/// The leases of runs that still need `override.cfg`. A lease names the server process that
-/// holds it; one whose server is gone (it crashed before restoring) is removed.
-fn live_leases(project: &Path) -> usize {
+/// The leases of runs that still need `override.cfg`, the newest first. A lease names the
+/// server process that holds it; one whose server is gone (it crashed before restoring) is
+/// removed.
+fn live_leases(project: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(project.join(LEASE_DIR)) else {
-        return 0;
+        return Vec::new();
     };
-    let mut live = 0;
+    let mut live = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let owner = std::fs::read_to_string(&path)
@@ -1376,12 +1377,52 @@ fn live_leases(project: &Path) -> usize {
             .and_then(|text| text.trim().parse::<u32>().ok());
         let alive = owner.is_some_and(|pid| pid == std::process::id() || process_runs(pid));
         if alive {
-            live += 1;
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+            live.push((modified, path));
         } else {
             let _ = std::fs::remove_file(&path);
         }
     }
-    live
+    live.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    live.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The runtime autoload a live run loads, found from its lease name (`run-<id>`): its private
+/// copy when it has one, else the project's addon. None when neither is there any more.
+fn lease_runtime(project: &Path, lease: &Path) -> Option<String> {
+    let name = lease.file_name()?.to_str()?;
+    let copy = format!("{COPY_ROOT}/{name}/mcp_runtime.gd");
+    if name.starts_with("run-") && project.join(&copy).is_file() {
+        return Some(format!("res://{copy}"));
+    }
+    RUNTIME_FILES
+        .iter()
+        .all(|(relative, _)| project.join(relative).is_file())
+        .then(|| format!("res://{ADDON_RUNTIME}mcp_runtime.gd"))
+}
+
+/// Whether `override.cfg` (our version of it) names a runtime autoload whose script exists.
+fn autoload_exists(project: &Path, config: &str) -> bool {
+    let Some(start) = config.find(MARKER) else {
+        return false;
+    };
+    config[start..]
+        .lines()
+        .find_map(|line| line.strip_prefix("GodotMcpRuntime=\"res://"))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .is_some_and(|relative| project.join(relative).is_file())
+}
+
+/// Our `override.cfg`: the person's own file, when there is one, followed by the autoload.
+fn override_body(original: Option<&[u8]>, autoload: &str) -> String {
+    let autoload = format!("{MARKER}\n[autoload]\n\nGodotMcpRuntime=\"{autoload}\"\n");
+    match original {
+        Some(bytes) => format!(
+            "{}\n\n{autoload}",
+            String::from_utf8_lossy(bytes).trim_end()
+        ),
+        None => autoload,
+    }
 }
 
 fn write_override(project: &Path, source: &RuntimeSource, run_id: &str) -> Result<OverrideState> {
@@ -1422,17 +1463,7 @@ fn write_override(project: &Path, source: &RuntimeSource, run_id: &str) -> Resul
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&lease, std::process::id().to_string())?;
-    let autoload = format!(
-        "{MARKER}\n[autoload]\n\nGodotMcpRuntime=\"{}\"\n",
-        source.autoload
-    );
-    let body = match &original {
-        Some(bytes) => format!(
-            "{}\n\n{autoload}",
-            String::from_utf8_lossy(bytes).trim_end()
-        ),
-        None => autoload,
-    };
+    let body = override_body(original.as_deref(), &source.autoload);
     if let Err(err) = std::fs::write(&path, body) {
         let _ = std::fs::remove_file(&lease);
         return Err(err.into());
@@ -1446,28 +1477,52 @@ fn write_override(project: &Path, source: &RuntimeSource, run_id: &str) -> Resul
     })
 }
 
-/// Ends this run's lease. While another run still holds one, `override.cfg` keeps the runtime
-/// autoload; the last run puts the person's file back (or removes ours when there was none).
+/// Ends this run's lease and removes its private runtime copy. While another run still holds a
+/// lease, `override.cfg` keeps a runtime autoload, and one that named this run's copy is pointed
+/// at a live run's runtime instead (each run writes its own path, so the last one started may
+/// end first). The last run puts the person's file back (or removes ours when there was none).
 fn restore_override(state: &OverrideState) {
     {
         let _guard = lock_override(&state.project);
         let _ = std::fs::remove_file(&state.lease);
-        if live_leases(&state.project) == 0 {
+        if let Some(dir) = &state.copied {
+            remove_copy(dir);
+        }
+        let current = std::fs::read(&state.path)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let ours = current.as_deref().is_some_and(|text| text.contains(MARKER));
+        let live = live_leases(&state.project);
+        let keep = if live.is_empty() {
+            false
+        } else if !ours
+            || current
+                .as_deref()
+                .is_some_and(|text| autoload_exists(&state.project, text))
+        {
+            true
+        } else if let Some(autoload) = live
+            .iter()
+            .find_map(|lease| lease_runtime(&state.project, lease))
+        {
+            let original = std::fs::read(&state.backup_path).ok();
+            let _ = std::fs::write(&state.path, override_body(original.as_deref(), &autoload));
+            true
+        } else {
+            // No live run has a runtime to load, so the autoload would only fail to load.
+            false
+        };
+        if !keep {
             if let Ok(bytes) = std::fs::read(&state.backup_path) {
                 let _ = std::fs::write(&state.path, bytes);
                 let _ = std::fs::remove_file(&state.backup_path);
-            } else if std::fs::read(&state.path)
-                .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(MARKER))
-            {
+            } else if ours {
                 let _ = std::fs::remove_file(&state.path);
             }
         }
     }
     prune_empty_parents(&state.lease);
     prune_empty_parents(&state.backup_path);
-    if let Some(dir) = &state.copied {
-        remove_copy(dir);
-    }
 }
 
 impl Drop for GameHub {
@@ -1728,6 +1783,66 @@ mod tests {
         restore_override(&second);
         assert_eq!(std::fs::read_to_string(&override_path).unwrap(), user);
         assert!(!project.path().join(".godot").exists());
+    }
+
+    #[test]
+    fn stopping_the_later_run_points_the_autoload_back_at_a_live_runs_runtime() {
+        let project = project();
+        let user = "[display]\n\nwindow/size/viewport_width=640\n";
+        let override_path = project.path().join("override.cfg");
+        write(&override_path, user);
+        let first_source = ensure_runtime(project.path(), "aaaa1111").unwrap();
+        let first = inject_override(project.path(), &first_source, "aaaa1111").unwrap();
+        for id in ["bbbb2222", "cccc3333"] {
+            let source = ensure_runtime(project.path(), id).unwrap();
+            let state = inject_override(project.path(), &source, id).unwrap();
+            // The later run is stopped while the first one keeps going.
+            restore_override(&state);
+            let after = std::fs::read_to_string(&override_path).unwrap();
+            assert!(after.contains(&first_source.autoload), "{after}");
+            assert!(!after.contains(&format!("run-{id}")), "{after}");
+            assert_eq!(after.matches("viewport_width=640").count(), 1, "{after}");
+            assert!(
+                !project
+                    .path()
+                    .join(format!(".godot/godot_mcp/run-{id}"))
+                    .exists()
+            );
+        }
+
+        restore_override(&first);
+        assert_eq!(std::fs::read_to_string(&override_path).unwrap(), user);
+        assert!(!project.path().join(".godot").exists());
+    }
+
+    #[test]
+    fn stopping_the_earlier_run_keeps_the_later_runs_autoload() {
+        let project = project();
+        let override_path = project.path().join("override.cfg");
+        let first_source = ensure_runtime(project.path(), "aaaa1111").unwrap();
+        let first = inject_override(project.path(), &first_source, "aaaa1111").unwrap();
+        let second_source = ensure_runtime(project.path(), "bbbb2222").unwrap();
+        let second = inject_override(project.path(), &second_source, "bbbb2222").unwrap();
+        restore_override(&first);
+        let after = std::fs::read_to_string(&override_path).unwrap();
+        assert!(after.contains(&second_source.autoload), "{after}");
+        restore_override(&second);
+        assert!(!override_path.exists());
+    }
+
+    #[test]
+    fn a_live_lease_without_a_runtime_does_not_keep_a_dangling_autoload() {
+        let project = project();
+        let user = "[display]\n\nwindow/size/viewport_width=640\n";
+        let override_path = project.path().join("override.cfg");
+        write(&override_path, user);
+        // A run of this server whose runtime copy is already gone.
+        let orphan = project.path().join(super::LEASE_DIR).join("run-0rphan00");
+        write(&orphan, &std::process::id().to_string());
+        let source = ensure_runtime(project.path(), "abc12345").unwrap();
+        let state = inject_override(project.path(), &source, "abc12345").unwrap();
+        restore_override(&state);
+        assert_eq!(std::fs::read_to_string(&override_path).unwrap(), user);
     }
 
     #[test]
