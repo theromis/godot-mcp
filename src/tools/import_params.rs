@@ -424,7 +424,7 @@ fn requested_params(args: &Value) -> Result<Map<String, Value>, String> {
     for (key, value) in params {
         if !is_option_key(key) {
             return Err(format!(
-                "option name {key:?} is not one an importer uses: letters, digits and _ / . - only, like compress/mode"
+                "option name {key:?} is not one an importer uses: letters, digits and _ / . - @ only, like compress/mode"
             ));
         }
         if !(value.is_string() || value.is_number() || value.is_boolean()) {

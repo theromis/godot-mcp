@@ -416,13 +416,39 @@ func _change(config: ConfigFile, file: String, request: Dictionary) -> Dictionar
 
 
 # JSON has one number type: a whole number is stored as an int unless the option holds a float.
+# A Color option takes "Color(r, g, b, a)" or an HTML colour; an unstored option takes the
+# Color(...) form only, since an HTML colour may as well be a string option's text.
 func _typed(value: Variant, old: Variant) -> Variant:
+	if typeof(value) == TYPE_STRING and (typeof(old) == TYPE_COLOR or (old == null and str(value).strip_edges().begins_with("Color("))):
+		var colour: Variant = _colour(str(value), typeof(old) == TYPE_COLOR)
+		return value if colour == null else colour
 	if typeof(value) == TYPE_FLOAT:
 		if typeof(old) == TYPE_FLOAT:
 			return value
 		if value == floorf(value) and absf(value) < 9.0e15:
 			return int(value)
 	return value
+
+
+# Parsed by hand rather than with str_to_var: a request never builds a Variant from text.
+func _colour(text: String, html: bool) -> Variant:
+	var trimmed: String = text.strip_edges()
+	if trimmed.begins_with("Color(") and trimmed.ends_with(")"):
+		var parts: PackedStringArray = trimmed.substr(6, trimmed.length() - 7).split(",")
+		if parts.size() != 3 and parts.size() != 4:
+			return null
+		var components: Array[float] = []
+		for part: String in parts:
+			if not part.strip_edges().is_valid_float():
+				return null
+			components.append(part.strip_edges().to_float())
+		if components.size() == 3:
+			components.append(1.0)
+		return Color(components[0], components[1], components[2], components[3])
+	# 35 is the hash sign: its quoted form would end the Rust raw string this source sits in.
+	if html and trimmed.length() > 1 and trimmed.unicode_at(0) == 35 and Color.html_is_valid(trimmed):
+		return Color.html(trimmed)
+	return null
 "#;
 
 /// The script that writes uids back into binary resources. Fixed text: the pairs come from the

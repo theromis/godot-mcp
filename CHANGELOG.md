@@ -11,6 +11,8 @@ Releases 0.5.1 to 0.15.0 were built once per Godot version, from the branches `g
 ### Fixed
 
 - `godot_validate_script` without a language server no longer fails a script that uses one of the project's autoloads. `godot --headless --check-only` does not load autoloads, so Godot reported `Identifier not found: <Name>` after its analyzer had accepted the name. When every error is such a reference to a singleton autoload in `project.godot` (or a script depending on one), the check passes and says the references were not compiled; any other error still fails it.
+- `godot_set_export_preset` takes the option names Godot spells with `@`, such as the iOS `storyboard/custom_image@2x` and `storyboard/custom_image@3x`; they were refused as names Godot does not use. A full-width `＠` is refused with a pointer to the ASCII `@`.
+- `godot_set_export_preset` sets a Color option, such as the iOS `storyboard/custom_bg_color`, from `"Color(r, g, b, a)"` or an HTML colour `"#rrggbb"` / `"#rrggbbaa"`, and stores a Color. A string was refused as a value of another type. An option the preset does not store yet becomes a Color from the `Color(...)` form only.
 
 ## [0.17.0] - 2026-12-03
 

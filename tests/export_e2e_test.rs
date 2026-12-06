@@ -741,3 +741,133 @@ async fn a_pack_run_names_a_file_the_game_loads_by_a_built_path() {
     assert!(message.contains("export_files"), "{message}");
     assert!(message.contains("extra loaded: false"), "{message}");
 }
+
+/// The iOS preset as the editor writes it: option names with `@` and a Color option.
+const IOS_PRESETS: &str = r#"[preset.0]
+
+name="iOS"
+platform="iOS"
+runnable=true
+dedicated_server=false
+custom_features=""
+export_filter="all_resources"
+include_filter=""
+exclude_filter=""
+export_path=""
+
+[preset.0.options]
+
+storyboard/image_scale_mode=0
+storyboard/custom_image@2x=""
+storyboard/custom_image@3x=""
+storyboard/use_custom_bg_color=false
+storyboard/custom_bg_color=Color(0, 0, 0, 1)
+"#;
+
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ editor executable"]
+async fn ios_storyboard_images_and_colour_are_set() {
+    let dir = project();
+    let root = dir.path();
+    std::fs::write(root.join("export_presets.cfg"), IOS_PRESETS).expect("presets");
+    let tools = manager();
+
+    let images = report(
+        &call(
+            &tools,
+            "godot_set_export_preset",
+            json!({"name": "iOS", "options": {
+                "storyboard/custom_image@2x": "res://splash@2x.png",
+                "storyboard/custom_image@3x": "res://splash@3x.png",
+                "storyboard/use_custom_bg_color": true,
+                "storyboard/custom_bg_color": "Color(0.2, 0.4, 0.6, 1)"
+            }}),
+            root,
+        )
+        .await,
+    );
+    assert_eq!(images["new_options"], json!([]), "{images}");
+    assert_eq!(
+        images["preset"]["options"]["storyboard/custom_image@2x"],
+        "res://splash@2x.png"
+    );
+    assert_eq!(
+        images["preset"]["options"]["storyboard/custom_bg_color"],
+        "Color(0.2, 0.4, 0.6, 1)"
+    );
+    let stored = std::fs::read_to_string(root.join("export_presets.cfg")).expect("presets");
+    assert!(
+        stored.contains("storyboard/custom_image@3x=\"res://splash@3x.png\""),
+        "{stored}"
+    );
+    assert!(
+        stored.contains("storyboard/custom_bg_color=Color(0.2, 0.4, 0.6, 1)"),
+        "the colour stays a Color: {stored}"
+    );
+
+    let html = report(
+        &call(
+            &tools,
+            "godot_set_export_preset",
+            json!({"name": "iOS", "options": {"storyboard/custom_bg_color": "#ff000080"}}),
+            root,
+        )
+        .await,
+    );
+    let colour = html["preset"]["options"]["storyboard/custom_bg_color"]
+        .as_str()
+        .expect("colour")
+        .to_string();
+    assert!(colour.starts_with("Color(1, 0, 0, 0.50"), "{colour}");
+
+    let same = report(
+        &call(
+            &tools,
+            "godot_set_export_preset",
+            json!({"name": "iOS", "options": {"storyboard/custom_bg_color": "#ff000080"}}),
+            root,
+        )
+        .await,
+    );
+    assert_eq!(
+        same["changed"],
+        json!([]),
+        "the same colour changes nothing"
+    );
+
+    for wrong in ["red-ish", "Color(1, 0)", "Color(a, b, c)", "#12345"] {
+        let refused = call(
+            &tools,
+            "godot_set_export_preset",
+            json!({"name": "iOS", "options": {"storyboard/custom_bg_color": wrong}}),
+            root,
+        )
+        .await;
+        assert!(refused.is_error, "{wrong}");
+        assert!(
+            text(&refused).contains("holds a Color") && text(&refused).contains("#rrggbb"),
+            "{wrong}: {}",
+            text(&refused)
+        );
+    }
+
+    let created = report(
+        &call(
+            &tools,
+            "godot_set_export_preset",
+            json!({"name": "Phone", "create": true, "platform": "iOS",
+                "options": {"storyboard/custom_bg_color": "Color(0, 0, 0, 1)"}}),
+            root,
+        )
+        .await,
+    );
+    assert_eq!(
+        created["new_options"],
+        json!(["storyboard/custom_bg_color"])
+    );
+    let stored = std::fs::read_to_string(root.join("export_presets.cfg")).expect("presets");
+    assert!(
+        stored.contains("[preset.1.options]\n\nstoryboard/custom_bg_color=Color(0, 0, 0, 1)"),
+        "a Color literal for an unstored option is stored as a Color: {stored}"
+    );
+}

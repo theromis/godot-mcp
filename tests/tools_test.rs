@@ -7204,6 +7204,10 @@ async fn an_export_filter_and_export_files_are_checked_before_godot_runs() {
             json!({"name": "Data", "export_files": [7]}),
             "must be a string",
         ),
+        (
+            json!({"name": "Data", "options": {"storyboard/custom_image\u{ff20}2x": ""}}),
+            "ASCII @",
+        ),
     ] {
         let mut args = args;
         args["project_path"] = json!(project.path());
