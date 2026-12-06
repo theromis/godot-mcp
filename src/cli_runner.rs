@@ -1942,9 +1942,9 @@ impl CliRunner {
                 .unwrap_or_default(),
             None => Vec::new(),
         };
-        if output.status.success()
-            && let Some(names) = only_autoload_errors(&stderr, &autoloads)
-        {
+        // The exit status is not required: it differs between platforms after a script failed to
+        // load (0 on macOS, not on the Linux CI runners), and every stderr line is accounted for.
+        if let Some(names) = only_autoload_errors(&stderr, &autoloads) {
             Ok(format!(
                 "{}\n{}",
                 Self::HEADLESS_PARSE_CLEAN,
