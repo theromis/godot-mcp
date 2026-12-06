@@ -87,7 +87,7 @@ pub fn catalog() -> Vec<Tool> {
                 "custom_features": {"type": "string", "description": "Comma-separated feature tags."},
                 "options": {
                     "type": "object",
-                    "description": "Options by name, each a string, number or boolean, e.g. {\"binary_format/architecture\": \"arm32\"}.",
+                    "description": "Options by name, each a string, number or boolean, e.g. {\"binary_format/architecture\": \"arm32\"}. A Color option takes \"Color(r, g, b, a)\" or \"#rrggbb\" / \"#rrggbbaa\".",
                     "additionalProperties": {"type": ["string", "number", "boolean"]}
                 },
                 "project_path": project_path
@@ -217,13 +217,18 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
             );
         }
         Some("TYPE") => {
+            let expected = str_arg(&answer, "expected").unwrap_or("value of another type");
+            let hint = if expected == "Color" {
+                "Send the colour as a string: \"Color(r, g, b, a)\" with components from 0 to 1, or an HTML colour \"#rrggbb\" / \"#rrggbbaa\""
+            } else {
+                "Send a value of the type the option has (godot_list_export_presets shows it)"
+            };
             return ToolResult::error(
                 format!(
-                    "Option {} holds a {}; a value of another type is not stored",
+                    "Option {} holds a {expected}; a value of another type is not stored",
                     str_arg(&answer, "option").unwrap_or("?"),
-                    str_arg(&answer, "expected").unwrap_or("value of another type")
                 ),
-                &["Send a value of the type the option has (godot_list_export_presets shows it)"],
+                &[hint],
             );
         }
         Some(code) => return presets_unusable(code, &answer, &project),
@@ -593,9 +598,14 @@ fn set_request(args: &Value) -> Result<Value, String> {
             return Err(format!("at most {MAX_OPTIONS} options per call"));
         }
         for (key, value) in options {
+            if key.contains('\u{ff20}') {
+                return Err(format!(
+                    "option name {key:?} has a full-width \u{ff20}; Godot's names use the ASCII @, like storyboard/custom_image@2x"
+                ));
+            }
             if !is_option_key(key) {
                 return Err(format!(
-                    "option name {key:?} is not one Godot uses: letters, digits and _ / . - only, like binary_format/architecture"
+                    "option name {key:?} is not one Godot uses: letters, digits and _ / . - @ only, like binary_format/architecture"
                 ));
             }
             if !(value.is_string() || value.is_number() || value.is_boolean()) {
@@ -686,12 +696,14 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An option name as Godot spells them (`binary_format/architecture`,
+/// `storyboard/custom_image@2x`): characters `ConfigFile` writes as a bare key.
 pub(super) fn is_option_key(key: &str) -> bool {
     !key.is_empty()
-        && !key.starts_with(['/', '.', '-'])
+        && !key.starts_with(['/', '.', '-', '@'])
         && key
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-' | '@'))
 }
 
 /// The absolute file an export writes: inside the project, not in `.godot/`, not a project
@@ -1132,10 +1144,23 @@ mod tests {
             "texture_format/etc2_astc",
             "custom_template/release",
             "application/icon-path.x",
+            "storyboard/custom_image@2x",
         ] {
             assert!(is_option_key(good), "{good}");
         }
-        for bad in ["", "/x", "a=b", "a b", "a]b", "a\nb", "-a", "a\"b"] {
+        for bad in [
+            "",
+            "/x",
+            "a=b",
+            "a b",
+            "a]b",
+            "a\nb",
+            "-a",
+            "a\"b",
+            "@a",
+            "a;b",
+            "a\u{ff20}2x",
+        ] {
             assert!(!is_option_key(bad), "{bad:?}");
         }
     }
