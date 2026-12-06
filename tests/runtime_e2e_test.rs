@@ -8419,6 +8419,109 @@ async fn an_aimed_screenshot_looks_at_a_point_and_leaves_the_game_camera_alone()
 
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn an_aimed_screenshot_draws_from_its_place_with_physics_interpolation_on() {
+    // With physics interpolation on, a camera added between ticks is drawn from where the
+    // interpolation last saw it (the origin) until it is reset: the aimed picture looked away
+    // from the scene and came back empty.
+    if !windowed_game_can_open() {
+        eprintln!("skipped: a windowed capture needs a display server");
+        return;
+    }
+    let project = world_project();
+    let settings_path = project.path().join("project.godot");
+    let settings = std::fs::read_to_string(&settings_path).unwrap();
+    std::fs::write(
+        settings_path,
+        format!("{settings}\n[physics]\ncommon/physics_interpolation=true\n"),
+    )
+    .unwrap();
+    // The game camera looks away from the marker, so only a correctly placed copy sees it.
+    std::fs::write(
+        project.path().join("scripts/world.gd"),
+        "extends Node3D\n\nfunc _ready() -> void:\n\t($Rig/Camera as Camera3D).look_at_from_position(Vector3(0, 6, 8), Vector3(0, 0, 20))\n",
+    )
+    .unwrap();
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({"project_path": project.path(), "scene": "res://scenes/world.tscn", "mode": "process"}),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+    let _ = call(
+        &tools,
+        "godot_game_wait",
+        json!({"run_id": run_id, "frames": 10}),
+    )
+    .await;
+    let shot = |extra: Value| {
+        let tools = Arc::clone(&tools);
+        let run_id = run_id.clone();
+        async move {
+            let mut args = json!({"run_id": run_id, "max_dimension": 128});
+            if let (Some(base), Some(more)) = (args.as_object_mut(), extra.as_object()) {
+                for (key, value) in more {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+            call(&tools, "godot_game_screenshot", args).await
+        }
+    };
+    let plain = shot(json!({"save_baseline": "plain"})).await;
+    assert!(!plain.is_error, "{}", text_of(&plain));
+    // The same view from the origin: what a camera left at the origin draws.
+    let origin =
+        shot(json!({"save_baseline": "origin", "aim": {"position": [0, 0.01, 0], "look_at": [0, 0.01, -1]}}))
+            .await;
+    assert!(!origin.is_error, "{}", text_of(&origin));
+    let origin_sheet = shot(json!({
+        "save_baseline": "origin_sheet",
+        "frames": 2,
+        "aim": {"position": [0, 0.01, 0], "look_at": [0, 0.01, -1]}
+    }))
+    .await;
+    assert!(!origin_sheet.is_error, "{}", text_of(&origin_sheet));
+
+    for aim in [
+        json!({"position": [30, 2, 14], "look_at": [30, 2, 0]}),
+        json!({"at": [30, 2, 0], "distance": 15}),
+    ] {
+        let aimed = shot(json!({"baseline": "origin", "aim": aim})).await;
+        assert!(!aimed.is_error, "{}", text_of(&aimed));
+        assert!(
+            baseline_changed(&text_of(&aimed)) > 500,
+            "{aim}: the aimed camera drew from the origin: {}",
+            text_of(&aimed)
+        );
+        let sheet = shot(json!({"baseline": "origin_sheet", "aim": aim, "frames": 2})).await;
+        assert!(!sheet.is_error, "{}", text_of(&sheet));
+        assert!(
+            // Two 64x36 frames: the marker covers about 140 px of each.
+            baseline_changed(&text_of(&sheet)) > 150,
+            "{aim}: the aimed sheet drew from the origin: {}",
+            text_of(&sheet)
+        );
+    }
+    hold_now(&tools, &run_id).await;
+    let held = shot(
+        json!({"baseline": "origin", "aim": {"position": [30, 2, 14], "look_at": [30, 2, 0]}}),
+    )
+    .await;
+    assert!(!held.is_error, "{}", text_of(&held));
+    assert!(
+        baseline_changed(&text_of(&held)) > 500,
+        "held: the aimed camera drew from the origin: {}",
+        text_of(&held)
+    );
+
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+}
+
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
 async fn aimed_capture_preserves_instance_shader_geometry_without_advancing_a_hold() {
     if !windowed_game_can_open() {
         eprintln!("skipped: a windowed capture needs a display server");

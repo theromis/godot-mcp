@@ -762,6 +762,10 @@ static func _aim(rt: Node, params: Dictionary) -> Dictionary:
             viewport.set(property, source_viewport.get(property))
     var camera := Camera3D.new()
     camera.name = "GodotMcpAimCamera"
+    # With physics interpolation on, a camera placed between ticks is drawn from its last
+    # interpolated transform (the origin, for a new node) until the next tick: the copy is placed
+    # once and never moves, so it takes no part in the interpolation.
+    camera.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
     if source != null:
         for property: String in ["projection", "fov", "size", "near", "far", "keep_aspect", "frustum_offset", "cull_mask", "environment", "attributes", "compositor"]:
             if property in source:
