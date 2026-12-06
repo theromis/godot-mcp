@@ -8417,6 +8417,127 @@ async fn an_aimed_screenshot_looks_at_a_point_and_leaves_the_game_camera_alone()
     assert!(!stopped.is_error, "{}", text_of(&stopped));
 }
 
+fn image_size(note: &str) -> (u64, u64) {
+    note.strip_prefix("Game screenshot ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|size| size.split_once('x'))
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .unwrap_or_else(|| panic!("no image size in {note}"))
+}
+
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn an_aimed_screenshot_takes_up_from_gravity_and_warns_on_a_blank_picture() {
+    // A world whose up is +Z (gravity along -Z): aim without up kept [0, 1, 0], so a look along
+    // +Y had no roll and the picture came out on its side.
+    if !windowed_game_can_open() {
+        eprintln!("skipped: a windowed capture needs a display server");
+        return;
+    }
+    let project = world_project();
+    let settings_path = project.path().join("project.godot");
+    let settings = std::fs::read_to_string(&settings_path).unwrap();
+    std::fs::write(
+        settings_path,
+        format!("{settings}\n[physics]\n3d/default_gravity_vector=Vector3(0, 0, -1)\n"),
+    )
+    .unwrap();
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({"project_path": project.path(), "scene": "res://scenes/world.tscn", "mode": "process"}),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+    let _ = call(
+        &tools,
+        "godot_game_wait",
+        json!({"run_id": run_id, "frames": 10}),
+    )
+    .await;
+    let shot = |extra: Value| {
+        let tools = Arc::clone(&tools);
+        let run_id = run_id.clone();
+        async move {
+            let mut args = json!({"run_id": run_id, "max_dimension": 128});
+            if let (Some(base), Some(more)) = (args.as_object_mut(), extra.as_object()) {
+                for (key, value) in more {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+            call(&tools, "godot_game_screenshot", args).await
+        }
+    };
+
+    // Nothing but the clear colour: the answer says the picture is nearly one colour.
+    let blank = shot(json!({
+        "save_baseline": "blank",
+        "aim": {"position": [0, 100, 50], "look_at": [0, 200, 50]}
+    }))
+    .await;
+    assert!(!blank.is_error, "{}", text_of(&blank));
+    let blank_note = text_of(&blank);
+    assert!(blank_note.contains("NEARLY ONE COLOUR"), "{blank_note}");
+    let blank_aim = aim_of(&blank_note);
+    assert_eq!(blank_aim["up_from"], "gravity", "{blank_aim}");
+    assert!(close(&blank_aim["up"][2], 1.0), "{blank_aim}");
+    let (width, height) = image_size(&blank_note);
+
+    // Looking along +Y with the marker (x 27 to 33) to the right of the camera's x: with +Z up
+    // the right of the picture is +X, so the marker is in the right half only.
+    let upright = shot(json!({
+        "baseline": "blank",
+        "roi": {"x": width / 2, "y": 0, "w": width / 2, "h": height},
+        "aim": {"position": [26, -12, 2], "look_at": [26, 2, 2]}
+    }))
+    .await;
+    assert!(!upright.is_error, "{}", text_of(&upright));
+    let upright_note = text_of(&upright);
+    assert!(
+        baseline_changed(&upright_note) > 50,
+        "the marker is not on the right: {upright_note}"
+    );
+    assert!(
+        !upright_note.contains("NEARLY ONE COLOUR"),
+        "{upright_note}"
+    );
+    let upright_aim = aim_of(&upright_note);
+    assert_eq!(upright_aim["up_from"], "gravity", "{upright_aim}");
+    let left = shot(json!({
+        "baseline": "blank",
+        "roi": {"x": 0, "y": 0, "w": width / 2 - 2, "h": height},
+        "aim": {"position": [26, -12, 2], "look_at": [26, 2, 2]}
+    }))
+    .await;
+    assert!(!left.is_error, "{}", text_of(&left));
+    assert_eq!(
+        baseline_changed(&text_of(&left)),
+        0,
+        "the picture is rolled: {}",
+        text_of(&left)
+    );
+
+    // A given up still wins: -Z up turns the picture over and puts the marker on the left.
+    let flipped = shot(json!({
+        "baseline": "blank",
+        "roi": {"x": 0, "y": 0, "w": width / 2, "h": height},
+        "aim": {"position": [26, -12, 2], "look_at": [26, 2, 2], "up": [0, 0, -1]}
+    }))
+    .await;
+    assert!(!flipped.is_error, "{}", text_of(&flipped));
+    assert!(
+        baseline_changed(&text_of(&flipped)) > 50,
+        "{}",
+        text_of(&flipped)
+    );
+    assert_eq!(aim_of(&text_of(&flipped))["up_from"], "given");
+
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+}
+
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
 async fn an_aimed_screenshot_draws_from_its_place_with_physics_interpolation_on() {
