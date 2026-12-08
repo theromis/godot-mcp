@@ -1712,6 +1712,66 @@ func on_ready() -> void:
     );
 }
 
+/// `godot_attach_script` with `scene_path` opens that scene in the editor and attaches the script
+/// there, undoably, instead of changing the file behind the editor.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn attach_script_with_a_scene_path_opens_that_scene_in_the_editor() {
+    use godot_mcp::cli_runner::CliRunner;
+    use godot_mcp::tools::ToolManager;
+    use std::sync::Arc;
+
+    let editor = start_editor(false).await;
+    let (godot, _) = godot_binaries();
+    let tools = Arc::new(
+        ToolManager::new(BridgeClient::new(editor.port), CliRunner::new(godot))
+            .with_working_dir(editor.project.clone()),
+    );
+    let on_disk = "[gd_scene format=3]\n\n[node name=\"Other\" type=\"Node2D\"]\n";
+    std::fs::write(editor.project.join("other.tscn"), on_disk).expect("scene");
+    editor
+        .bridge
+        .send_command("resave_resources", json!({"paths": ["res://other.tscn"]}))
+        .await
+        .expect("refresh scene");
+    let attached = Arc::clone(&tools)
+        .call_tool(
+            "godot_attach_script",
+            json!({"scene_path": "res://other.tscn", "node_path": ".",
+                   "script_path": "res://script.gd"}),
+        )
+        .await;
+    assert!(!attached.is_error, "{}", tool_text(&attached));
+    assert!(
+        !tool_text(&attached).contains("written_as_text"),
+        "{}",
+        tool_text(&attached)
+    );
+    assert_eq!(
+        std::fs::read_to_string(editor.project.join("other.tscn")).expect("scene"),
+        on_disk,
+        "the file was changed behind the editor"
+    );
+    let open = editor
+        .bridge
+        .send_command("get_scene_tree", json!({}))
+        .await
+        .expect("tree");
+    assert_eq!(open["tree"]["name"], "Other", "{open}");
+    let properties = editor
+        .bridge
+        .send_command(
+            "get_node_properties",
+            json!({"node_path": ".", "properties": ["script"]}),
+        )
+        .await
+        .expect("properties");
+    assert!(
+        properties.to_string().contains("res://script.gd"),
+        "{properties}"
+    );
+}
+
 /// `set_project_setting` through a real editor stores what the server's file fallback stores for
 /// the same input, and refuses what it refuses (the fallback's real-engine test has the same
 /// table): a color from an HTML color or a name, a vector from its `project.godot` text, a whole

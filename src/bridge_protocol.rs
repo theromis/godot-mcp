@@ -272,7 +272,7 @@ mod tests {
         ("godot_save_scene", "save_scene", &[]),
         ("godot_resave_resources", "resave_resources", &["force"]),
         ("godot_create_scene", "create_scene", &[]),
-        ("godot_attach_script", "attach_script", &[]),
+        ("godot_attach_script", "attach_script", &["scene_path"]),
         ("godot_connect_signal", "connect_signal", &[]),
         ("godot_list_signals", "list_signals", &[]),
         ("godot_create_resource", "create_resource", &[]),

@@ -886,6 +886,179 @@ async fn create_scene_without_an_editor_writes_a_scene_file() {
     assert!(written.starts_with("[gd_scene"), "{written}");
 }
 
+/// Writes a script and registers its class as the editor's scan would.
+fn global_script(project: &Path, res_path: &str, text: &str, uid: Option<&str>) {
+    let file = project.join(res_path.trim_start_matches("res://"));
+    std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+    std::fs::write(&file, text).expect("script");
+    if let Some(uid) = uid {
+        std::fs::write(format!("{}.uid", file.display()), format!("{uid}\n")).expect("uid");
+    }
+    godot_mcp::godot::class_cache::register(project, res_path, text);
+}
+
+#[tokio::test]
+async fn create_scene_without_an_editor_makes_a_root_of_a_global_class() {
+    let project = project_dir();
+    let root = project.path();
+    global_script(
+        root,
+        "res://tools/store_shot.gd",
+        "class_name StoreShot\nextends Node\n",
+        Some("uid://c4storeshot"),
+    );
+    global_script(
+        root,
+        "res://tools/wide_shot.gd",
+        "class_name WideShot\nextends StoreShot\n",
+        None,
+    );
+    let made = call_classified(
+        "godot_create_scene",
+        json!({"scene_path": "res://tools/store_shot.tscn", "root_type": "StoreShot",
+               "root_name": "Shot", "project_path": root}),
+    )
+    .await;
+    assert!(!made.is_error, "{}", text(&made));
+    assert!(
+        text(&made).contains("res://tools/store_shot.gd"),
+        "{}",
+        text(&made)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("tools/store_shot.tscn")).expect("scene"),
+        "[gd_scene format=3]\n\n[ext_resource type=\"Script\" uid=\"uid://c4storeshot\" path=\"res://tools/store_shot.gd\" id=\"1_script\"]\n\n[node name=\"Shot\" type=\"Node\"]\nscript = ExtResource(\"1_script\")\n"
+    );
+
+    // A class that extends another global class takes the native base at the end of the chain.
+    let wide = call_classified(
+        "godot_create_scene",
+        json!({"scene_path": "res://wide.tscn", "root_type": "WideShot", "project_path": root}),
+    )
+    .await;
+    assert!(!wide.is_error, "{}", text(&wide));
+    let body = std::fs::read_to_string(root.join("wide.tscn")).expect("wide scene");
+    assert!(
+        body.contains("[node name=\"Root\" type=\"Node\"]"),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "[ext_resource type=\"Script\" path=\"res://tools/wide_shot.gd\" id=\"1_script\"]"
+        ),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn create_scene_without_an_editor_refuses_a_global_class_that_is_no_node() {
+    let project = project_dir();
+    let root = project.path();
+    global_script(
+        root,
+        "res://data.gd",
+        "class_name Data\nextends Resource\n",
+        None,
+    );
+    global_script(
+        root,
+        "res://abs.gd",
+        "@abstract\nclass_name Abs\nextends Node\n",
+        None,
+    );
+    global_script(
+        root,
+        "res://gone.gd",
+        "class_name Gone\nextends Node\n",
+        None,
+    );
+    std::fs::remove_file(root.join("gone.gd")).expect("remove");
+    for (class, expected) in [
+        ("Data", "not a Node type"),
+        ("Abs", "@abstract"),
+        ("Gone", "not in the project"),
+        ("Unknown", "lists no global class_name"),
+    ] {
+        let refused = call_classified(
+            "godot_create_scene",
+            json!({"scene_path": format!("res://{class}.tscn"), "root_type": class,
+                   "project_path": root}),
+        )
+        .await;
+        assert!(refused.is_error, "{class}: {}", text(&refused));
+        assert!(
+            text(&refused).contains(expected),
+            "{class}: {}",
+            text(&refused)
+        );
+        assert!(!root.join(format!("{class}.tscn")).exists(), "{class}");
+    }
+}
+
+#[tokio::test]
+async fn attach_script_without_an_editor_changes_the_scene_text() {
+    let project = project_dir();
+    let root = project.path();
+    std::fs::write(root.join("shot.gd"), "extends Node2D\n").expect("script");
+    std::fs::write(root.join("shot.gd.uid"), "uid://shot1\n").expect("uid");
+    std::fs::write(
+        root.join("main.tscn"),
+        "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"Kid\" type=\"Node2D\" parent=\".\"]\n",
+    )
+    .expect("scene");
+    let args = |node: &str, script: &str| {
+        json!({"scene_path": "res://main.tscn", "node_path": node, "script_path": script,
+               "project_path": root})
+    };
+    let attached = call("godot_attach_script", args(".", "res://shot.gd")).await;
+    assert!(!attached.is_error, "{}", text(&attached));
+    assert!(
+        text(&attached).contains("\"changed\": true"),
+        "{}",
+        text(&attached)
+    );
+    let body = std::fs::read_to_string(root.join("main.tscn")).expect("scene");
+    assert_eq!(
+        body,
+        "[gd_scene format=3]\n\n[ext_resource type=\"Script\" uid=\"uid://shot1\" path=\"res://shot.gd\" id=\"1_script\"]\n\n[node name=\"Main\" type=\"Node2D\"]\nscript = ExtResource(\"1_script\")\n\n[node name=\"Kid\" type=\"Node2D\" parent=\".\"]\n"
+    );
+
+    // The same script on a child reuses the resource; detaching the root keeps it for the child.
+    let kid = call("godot_attach_script", args("Kid", "res://shot.gd")).await;
+    assert!(!kid.is_error, "{}", text(&kid));
+    let detached = call("godot_attach_script", args(".", "")).await;
+    assert!(!detached.is_error, "{}", text(&detached));
+    let body = std::fs::read_to_string(root.join("main.tscn")).expect("scene");
+    assert_eq!(body.matches("[ext_resource").count(), 1, "{body}");
+    assert_eq!(
+        body.matches("script = ExtResource(\"1_script\")").count(),
+        1,
+        "{body}"
+    );
+    assert!(
+        body.ends_with("parent=\".\"]\nscript = ExtResource(\"1_script\")\n"),
+        "{body}"
+    );
+
+    for (bad, expected) in [
+        (args("Nope", "res://shot.gd"), "no node at path"),
+        (args(".", "res://missing.gd"), "does not exist"),
+        (
+            json!({"node_path": ".", "script_path": "res://shot.gd", "project_path": root}),
+            "scene_path",
+        ),
+    ] {
+        let before = std::fs::read_to_string(root.join("main.tscn")).expect("scene");
+        let refused = call("godot_attach_script", bad).await;
+        assert!(refused.is_error, "{}", text(&refused));
+        assert!(text(&refused).contains(expected), "{}", text(&refused));
+        assert_eq!(
+            std::fs::read_to_string(root.join("main.tscn")).expect("scene"),
+            before
+        );
+    }
+}
+
 #[tokio::test]
 async fn create_resource_without_an_editor_never_replaces_a_file() {
     let project = project_dir();

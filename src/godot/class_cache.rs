@@ -937,6 +937,55 @@ fn read_string(chars: &[char], start: usize, raw: bool) -> Result<(String, usize
     Err("a string literal in its header is not closed".into())
 }
 
+/// A global script class the cache lists, with the first base along its chain that the cache
+/// does not list (the native class a node of it is made of).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalClass {
+    pub entry: ClassEntry,
+    pub native_base: String,
+}
+
+/// Looks `class` up in the project's cache. `Ok(None)` when the cache does not list it; an error
+/// when the cache cannot be read or the class's chain of global bases is broken or loops.
+pub fn global_class(project: &Path, class: &str) -> Result<Option<GlobalClass>, String> {
+    let text = match std::fs::read_to_string(project.join(CACHE_FILE)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {CACHE_FILE}: {error}")),
+    };
+    let cache = Cache::parse(&text).map_err(|reason| format!("{CACHE_FILE}: {reason}"))?;
+    let Some(path) = cache.path_of(class) else {
+        return Ok(None);
+    };
+    let Some(entry) = cache.entry(&path) else {
+        return Ok(None);
+    };
+    let mut base = entry.base.clone();
+    for _ in 0..MAX_EXTENDS_DEPTH {
+        let Some(parent) = cache
+            .path_of(&base)
+            .and_then(|parent_path| cache.entry(&parent_path))
+        else {
+            if base.is_empty() {
+                return Err(format!("{CACHE_FILE} records no base class for {class}"));
+            }
+            return Ok(Some(GlobalClass {
+                entry,
+                native_base: base,
+            }));
+        };
+        base = parent.base;
+    }
+    Err(format!(
+        "the chain of base classes of {class} in {CACHE_FILE} is too long or loops"
+    ))
+}
+
+/// The file a cache entry's `res://` path names inside the project, or `None` when it leaves it.
+pub fn script_file(project: &Path, res_path: &str) -> Option<PathBuf> {
+    project_file(project, res_path)
+}
+
 /// Every class the cache lists, by class name: used by tests and diagnostics.
 pub fn listed(project: &Path) -> BTreeMap<String, String> {
     let Ok(text) = std::fs::read_to_string(project.join(CACHE_FILE)) else {
@@ -1170,5 +1219,30 @@ mod tests {
         );
         register(root, "res://a.gd", "class_name Alpha\n");
         assert!(unregistered(root).is_empty());
+    }
+
+    #[test]
+    fn finds_a_global_class_and_its_native_base_through_global_bases() {
+        let project = tempfile::tempdir().expect("project");
+        let root = project.path();
+        assert_eq!(global_class(root, "Shot"), Ok(None), "no cache yet");
+        register(
+            root,
+            "res://base.gd",
+            "class_name ShotBase extends Node2D\n",
+        );
+        register(root, "res://shot.gd", "class_name Shot extends ShotBase\n");
+        let found = global_class(root, "Shot")
+            .expect("readable")
+            .expect("listed");
+        assert_eq!(found.entry.path, "res://shot.gd");
+        assert_eq!(found.entry.base, "ShotBase");
+        assert_eq!(found.native_base, "Node2D");
+        assert_eq!(global_class(root, "Node2D"), Ok(None));
+        assert_eq!(
+            script_file(root, "res://shot.gd"),
+            Some(root.join("shot.gd"))
+        );
+        assert_eq!(script_file(root, "res://../x.gd"), None);
     }
 }

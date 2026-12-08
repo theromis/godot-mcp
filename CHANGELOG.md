@@ -8,6 +8,11 @@ Releases 0.5.1 to 0.15.0 were built once per Godot version, from the branches `g
 
 ## [Unreleased]
 
+### Added
+
+- Without an editor, `godot_create_scene` takes a global `class_name` as `root_type`, as it does with the editor: it looks the class up in `.godot/global_script_class_cache.cfg`, writes its native base (following global bases) as the root's type and attaches its script as an `ext_resource`, by uid when the script has a `.uid` file. An abstract class, a class whose base is not a Node, and a class listed for a script that is gone are refused. It used to answer that the class "is not a Node type".
+- `godot_attach_script` works without an editor: with `scene_path` (and `project_path`) it attaches or detaches the script of a node declared in a text `.tscn` (the root is `.`), reusing an `ext_resource` the scene already has and dropping one nothing uses any more. A node that exists only inside an instanced scene is refused. With an editor, `scene_path` opens that scene before attaching.
+
 ### Fixed
 
 - `godot_validate_script` without a language server no longer fails a script that uses one of the project's autoloads. `godot --headless --check-only` does not load autoloads, so Godot reported `Identifier not found: <Name>` after its analyzer had accepted the name. When every error is such a reference to a singleton autoload in `project.godot` (or a script depending on one), the check passes and says the references were not compiled; any other error still fails it.
