@@ -4,7 +4,7 @@ A fast, cross-platform [Model Context Protocol](https://modelcontextprotocol.io)
 
 - **One native binary** for Windows, Linux, and macOS (Intel and Apple Silicon). No Node.js or Python.
 - **Live editor bridge.** A small GDScript plugin exposes the open scenes over a local WebSocket (loopback only, token-protected). Node edits go through `EditorUndoRedoManager`, so anything the AI changes can be undone with `Ctrl+Z`.
-- **Headless fallback.** Without a running editor, the server calls the Godot binary directly to report the engine version, validate scripts, launch the editor, run the project as a managed game and ask Godot's language server about scripts. It writes scripts, scenes, resources and project settings as files.
+- **Headless fallback.** Without a running editor, the server calls the Godot binary directly to report the engine version, validate scripts, launch the editor, run the project as a managed game and ask Godot's language server about scripts. It writes scripts, scenes (a root of a global `class_name` included), resources and project settings as files, and attaches a script to a node of a text scene.
 
 ## Installation
 

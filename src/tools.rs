@@ -38,6 +38,7 @@ mod resource_props;
 mod review;
 mod run;
 mod scenario;
+mod scene_text;
 mod scripts;
 mod shaders;
 mod world_map;

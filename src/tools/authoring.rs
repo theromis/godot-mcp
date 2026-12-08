@@ -1,14 +1,17 @@
 //! Scene, script, signal, resource and project-setting edits.
 //!
 //! The editor path goes through the bridge and is undoable. With no editor, creating
-//! a scene, a resource or a project setting falls back to writing the file.
+//! a scene, a resource or a project setting, and attaching a script to a node of a text
+//! scene, fall back to writing the file.
 
 use super::editor::LaunchedEditorState;
+use super::scene_text;
 use super::shaders::{random_uid, uid_text};
 use super::{EditorChoice, ToolManager, str_arg};
 use crate::bridge_protocol::for_editor;
 use crate::cli_runner::{ClassKind, SettingType};
 use crate::error::McpError;
+use crate::godot::class_cache;
 use crate::godot::{UidCacheUpdate, record_uids};
 use crate::paths::{res_display, resolve_in_project};
 use crate::protocol::{Tool, ToolResult};
@@ -26,14 +29,14 @@ pub fn catalog() -> Vec<Tool> {
         ).additive_idempotent(),
         tool(
             "godot_create_scene",
-            "Creates a .tscn with one root node (opened in the editor when connected, else written directly). Refuses an existing scene.",
-            json!({"scene_path": s("res:// path ending in .tscn"), "root_type": s("Default Node2D."), "root_name": s("Default Root."), "project_path": s("")}),
+            "Creates a .tscn with one root node (opened in the editor when connected, else written directly). Refuses an existing scene. root_type may be a global class_name: the root is its native base with the script attached.",
+            json!({"scene_path": s("res:// path ending in .tscn"), "root_type": s("Node class or global class_name. Default Node2D."), "root_name": s("Default Root."), "project_path": s("")}),
             &["scene_path"],
         ).additive_idempotent(),
         tool(
             "godot_attach_script",
-            "Attaches an existing project script to a node in the edited scene (undoable); empty script_path detaches.",
-            json!({"node_path": s(""), "script_path": s("res:// path, or empty to detach."), "make_editable": super::make_editable_param()}),
+            "Attaches an existing project script to a node in the edited scene (undoable); empty script_path detaches. With scene_path, that scene is opened in the editor first; with no editor, scene_path is required and the .tscn is changed as text (the node must be declared in that file, not inside an instanced scene).",
+            json!({"node_path": s("Relative to the scene root; . is the root."), "script_path": s("res:// path, or empty to detach."), "scene_path": s("res:// .tscn to change; required without an editor."), "make_editable": super::make_editable_param(), "project_path": s("")}),
             &["node_path"],
         ).destructive_idempotent(),
         tool(
@@ -92,7 +95,7 @@ pub async fn call(tools: &ToolManager, name: &str, args: Value) -> ToolResult {
     match name {
         "godot_create_project" => create_project(&args),
         "godot_create_scene" => create_scene(tools, &args).await,
-        "godot_attach_script" => editor_or_error(tools, "attach_script", &args).await,
+        "godot_attach_script" => attach_script(tools, &args).await,
         "godot_connect_signal" => editor_or_error(tools, "connect_signal", &args).await,
         "godot_list_signals" => editor_or_error(tools, "list_signals", &args).await,
         "godot_create_resource" => create_resource(tools, &args).await,
@@ -202,19 +205,17 @@ async fn write_scene(tools: &ToolManager, args: &Value) -> ToolResult {
             &["Example: Node2D, CharacterBody3D, Control"],
         );
     }
-    match tools.cli.class_kind(root_type).await {
-        Ok(ClassKind::Scene) => {}
-        Ok(_) => {
-            return ToolResult::error(
-                format!("Class '{root_type}' is not a Node type"),
-                &["Use a Node class the engine can create, such as Node2D, Node3D or Control"],
-            );
-        }
-        Err(error) => return class_check_failed(&error),
-    }
     let project = match tools.host_project(args) {
         Ok(path) => path,
         Err(result) => return result,
+    };
+    let (native_type, script) = match tools.cli.class_kind(root_type).await {
+        Ok(ClassKind::Scene) => (root_type.to_string(), None),
+        Ok(_) => match global_class_root(tools, &project, root_type).await {
+            Ok((native, script)) => (native, Some(script)),
+            Err(result) => return result,
+        },
+        Err(error) => return class_check_failed(&error),
     };
     let file = match resolve_in_project(&project, scene_path) {
         Ok(file) => file,
@@ -225,10 +226,7 @@ async fn write_scene(tools: &ToolManager, args: &Value) -> ToolResult {
             );
         }
     };
-    let body = format!(
-        "[gd_scene format=3]\n\n[node name={} type=\"{root_type}\"]\n",
-        godot_string(&root_name)
-    );
+    let body = scene_text::new_scene(&root_name, &native_type, script.as_ref());
     match create_new_file(&file, &body) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -244,11 +242,94 @@ async fn write_scene(tools: &ToolManager, args: &Value) -> ToolResult {
             );
         }
     }
+    let kind = match &script {
+        None => root_type.to_string(),
+        Some(script) => format!(
+            "global class {root_type}: a {native_type} root with {} attached{}",
+            script.res_path,
+            if script.uid.is_some() {
+                " by its uid"
+            } else {
+                ""
+            }
+        ),
+    };
     ToolResult::text(format!(
-        "Created {scene_path} ({root_type}, root node named {}) in {} as text, because no editor has this project open.",
+        "Created {scene_path} ({kind}, root node named {}) in {} as text, because no editor has this project open.",
         serde_json::to_string(&root_name).unwrap_or_default(),
         project.display()
     ))
+}
+
+/// A scene root of the project's global script class `class`, as the editor's Create Node
+/// dialog makes it: the class's native base as the node type, with the class's script attached.
+async fn global_class_root(
+    tools: &ToolManager,
+    project: &Path,
+    class: &str,
+) -> Result<(String, scene_text::ScriptRef), ToolResult> {
+    let not_a_node = |detail: String| {
+        ToolResult::error(
+            format!("Class '{class}' is not a Node type: {detail}"),
+            &[
+                "Use a Node class the engine can create, such as Node2D, Node3D or Control",
+                "Or a global class_name whose script extends a Node class (it must be listed in .godot/global_script_class_cache.cfg)",
+            ],
+        )
+    };
+    let found = match class_cache::global_class(project, class) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return Err(not_a_node(format!(
+                "the engine has no such class and {} lists no global class_name of that name. If a script declares it, {}",
+                class_cache::CACHE_FILE,
+                class_cache::REGISTER_STEP
+            )));
+        }
+        Err(reason) => {
+            return Err(ToolResult::error(
+                format!(
+                    "Class '{class}' could not be looked up among the project's global classes: {reason}"
+                ),
+                &[&format!(
+                    "To rebuild the class list, {}",
+                    class_cache::REGISTER_STEP
+                )],
+            ));
+        }
+    };
+    let script_path = found.entry.path.clone();
+    let Some(file) = class_cache::script_file(project, &script_path).filter(|file| file.is_file())
+    else {
+        return Err(ToolResult::error(
+            format!(
+                "Global class '{class}' is listed for {script_path}, but that script is not in the project"
+            ),
+            &[&format!(
+                "Restore the script, or rebuild the class list: {}",
+                class_cache::REGISTER_STEP
+            )],
+        ));
+    };
+    if found.entry.is_abstract {
+        return Err(ToolResult::error(
+            format!(
+                "Global class '{class}' ({script_path}) is @abstract, so no node of it can be made"
+            ),
+            &["Use a class that extends it and is not abstract"],
+        ));
+    }
+    let native = found.native_base;
+    match tools.cli.class_kind(&native).await {
+        Ok(ClassKind::Scene) => {}
+        Ok(_) => {
+            return Err(not_a_node(format!(
+                "its script {script_path} extends {native}, which is not a Node class the engine can create"
+            )));
+        }
+        Err(error) => return Err(class_check_failed(&error)),
+    }
+    Ok((native, scene_text::ScriptRef::of_file(&file, &script_path)))
 }
 
 async fn create_resource(tools: &ToolManager, args: &Value) -> ToolResult {
@@ -416,6 +497,178 @@ fn node_name(requested: &str) -> String {
             }
         })
         .collect()
+}
+
+async fn attach_script(tools: &ToolManager, args: &Value) -> ToolResult {
+    let choice = match tools.editor_choice(args, true).await {
+        Ok(choice) => choice,
+        Err(result) => return result,
+    };
+    if !matches!(choice, EditorChoice::Host) {
+        match editor_attach(tools, args).await {
+            Ok(value) => return editor_answer(&choice, value),
+            Err(McpError::BridgeUnavailable(_)) => {}
+            Err(error) => return super::bridge_error_result(&error),
+        }
+    }
+    write_attached_script(tools, args).await
+}
+
+/// Opens `scene_path` in the editor when the call names one, then attaches there.
+async fn editor_attach(tools: &ToolManager, args: &Value) -> Result<Value, McpError> {
+    if let Some(scene_path) = str_arg(args, "scene_path") {
+        tools
+            .bridge
+            .send_command("open_scene", json!({"scene_path": scene_path}))
+            .await?;
+    }
+    tools
+        .bridge
+        .send_command("attach_script", for_editor(args, &["scene_path"]))
+        .await
+}
+
+/// Attaches (or detaches) a script by changing the text of a .tscn no editor holds.
+async fn write_attached_script(tools: &ToolManager, args: &Value) -> ToolResult {
+    let Some(scene_path) = str_arg(args, "scene_path") else {
+        return ToolResult::error(
+            "No editor with the Godot MCP Bridge has this project open, and no scene_path was given, so there is no scene to attach the script in",
+            &[
+                "Pass scene_path (a res:// .tscn) and project_path to change that scene file as text",
+                "Or open the project in the editor with the Godot MCP Bridge plugin and attach it in the edited scene",
+            ],
+        );
+    };
+    if !scene_path.ends_with(".tscn") {
+        return ToolResult::error(
+            "scene_path must be a text scene ending in .tscn",
+            &["A binary .scn can only be changed in the editor: open it there"],
+        );
+    }
+    let node_path = str_arg(args, "node_path").unwrap_or(".");
+    let script_arg =
+        str_arg(args, "script_path").filter(|path| !path.is_empty() && *path != "null");
+    let project = match tools.host_project(args) {
+        Ok(path) => path,
+        Err(result) => return result,
+    };
+    match tools.wait_for_launched_editor(&project).await {
+        LaunchedEditorState::NotRunning => {}
+        LaunchedEditorState::Connected { .. } => {
+            return ToolResult::error(
+                "The editor this server launched for the project connected while the call waited, so the scene file was not changed behind it",
+                &["Repeat the call: it now goes to the editor"],
+            );
+        }
+        LaunchedEditorState::NotConnected { pid } => {
+            return ToolResult::error(
+                format!(
+                    "The editor this server launched for '{}' (PID {pid}) runs but is not connected to the bridge yet, so {scene_path} was not changed: it would be saved over by that editor",
+                    project.display()
+                ),
+                &[
+                    "Wait until the editor has finished opening the project (godot_get_project_info answers), then repeat the call",
+                    "Or close the editor with godot_close_editor and repeat the call",
+                ],
+            );
+        }
+    }
+    let path_hint = &["Use a res:// path or a path relative to the project directory"];
+    let scene_file = match resolve_in_project(&project, scene_path) {
+        Ok(file) => file,
+        Err(problem) => return ToolResult::error(problem, path_hint),
+    };
+    let scene_res = res_display(&project, &scene_file);
+    let Ok(text) = std::fs::read_to_string(&scene_file) else {
+        return ToolResult::error(
+            format!("Cannot read the scene {scene_res}"),
+            &["Check scene_path, or create the scene first with godot_create_scene"],
+        );
+    };
+    let script = match script_arg {
+        None => None,
+        Some(script_path) => {
+            let file = match resolve_in_project(&project, script_path) {
+                Ok(file) => file,
+                Err(problem) => return ToolResult::error(problem, path_hint),
+            };
+            let res_path = res_display(&project, &file);
+            if !file.is_file() {
+                return ToolResult::error(
+                    format!("Script file does not exist: {res_path}"),
+                    &["Create it first with godot_create_script, then attach it"],
+                );
+            }
+            if !matches!(
+                file.extension().and_then(|ext| ext.to_str()),
+                Some("gd" | "cs")
+            ) {
+                return ToolResult::error(
+                    format!("{res_path} is not a script (.gd or .cs)"),
+                    &["Pass the res:// path of a GDScript or C# script"],
+                );
+            }
+            Some(scene_text::ScriptRef::of_file(&file, &res_path))
+        }
+    };
+    let edit = match scene_text::set_node_script(&text, node_path, script.as_ref()) {
+        Ok(edit) => edit,
+        Err(problem) => {
+            return ToolResult::error(
+                format!("{scene_res} was not changed: {problem}"),
+                &[
+                    "Pass node_path relative to the scene root (. for the root), as the scene file declares it",
+                    "Or open the project in the editor with the Godot MCP Bridge plugin and attach it there",
+                ],
+            );
+        }
+    };
+    if edit.changed && write_replacing(&scene_file, &edit.text).is_err() {
+        return ToolResult::error(
+            format!("Failed to write {scene_res}"),
+            &["Check that the scene file is writable"],
+        );
+    }
+    let script_path = script.as_ref().map(|script| script.res_path.clone());
+    let note = match (&script_path, edit.changed) {
+        (Some(path), true) => format!(
+            "Attached {path} to {} ({}) in {scene_res} as text, because no editor has this project open.",
+            edit.node_path, edit.node_type
+        ),
+        (None, true) => format!(
+            "Detached the script of {} ({}) in {scene_res} as text, because no editor has this project open.",
+            edit.node_path, edit.node_type
+        ),
+        (Some(path), false) => format!(
+            "{} already has {path}; nothing was written.",
+            edit.node_path
+        ),
+        (None, false) => format!("{} has no script; nothing was written.", edit.node_path),
+    };
+    ToolResult::text(
+        serde_json::to_string_pretty(&json!({
+            "scene_path": scene_res,
+            "node_path": edit.node_path,
+            "script_path": script_path.unwrap_or_default(),
+            "changed": edit.changed,
+            "written_as_text": true,
+            "note": note,
+        }))
+        .unwrap_or_default(),
+    )
+}
+
+/// Replaces `file` through a temporary file next to it, so a reader never sees half of it.
+fn write_replacing(file: &Path, body: &str) -> std::io::Result<()> {
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = file.with_file_name(format!(".{name}.{}.godot-mcp.tmp", std::process::id()));
+    std::fs::write(&temporary, body)?;
+    std::fs::rename(&temporary, file).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temporary);
+    })
 }
 
 async fn editor_or_error(tools: &ToolManager, command: &str, args: &Value) -> ToolResult {
@@ -665,7 +918,7 @@ fn is_setting_key(key: &str) -> bool {
 
 /// A string as `project.godot` stores it: quoted, with every character that would end the
 /// value or the line escaped.
-fn godot_string(text: &str) -> String {
+pub(super) fn godot_string(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('"');
     for character in text.chars() {

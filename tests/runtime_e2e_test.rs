@@ -5990,6 +5990,87 @@ async fn created_scene_without_an_editor_loads_with_the_name_godot_keeps() {
     }
 }
 
+/// Without an editor, a scene whose root is a global class and a script attached to a node of a
+/// text scene load in Godot with the script on the node, named by the uid Godot gave it.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn scene_scripts_written_without_an_editor_load_in_godot() {
+    let _ = IGNORE;
+    let project = project_dir_with_scripts();
+    let root = project.path();
+    std::fs::create_dir_all(root.join("tools")).unwrap();
+    std::fs::write(
+        root.join("tools/store_shot.gd"),
+        "class_name StoreShot\nextends Node\n\nfunc shot() -> String:\n\treturn \"store\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tools/kid.gd"),
+        "extends Node2D\n\nfunc shot() -> String:\n\treturn \"kid\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scripts/load_shots.gd"),
+        "extends SceneTree\n\nfunc _initialize() -> void:\n\tvar found: Dictionary = {}\n\tfor path: String in [\"res://tools/store_shot.tscn\", \"res://tools/kid.tscn\"]:\n\t\tvar packed: PackedScene = ResourceLoader.load(path, \"\", ResourceLoader.CACHE_MODE_IGNORE)\n\t\tif packed == null:\n\t\t\tfound[path] = \"<not loaded>\"\n\t\t\tcontinue\n\t\tvar scene: Node = packed.instantiate()\n\t\tvar node: Node = scene if path.ends_with(\"store_shot.tscn\") else scene.get_node(\"Kid\")\n\t\tfound[path] = \"%s %s %s\" % [node.get_class(), node.get_script().resource_path if node.get_script() else \"-\", node.call(\"shot\") if node.has_method(\"shot\") else \"-\"]\n\t\tscene.free()\n\tvar out := FileAccess.open(\"res://shots_out.json\", FileAccess.WRITE)\n\tout.store_string(JSON.stringify(found))\n\tout.close()\n\tquit(0)\n",
+    )
+    .unwrap();
+    let tools = manager(root);
+    // The import scan registers the class and gives the scripts their .uid files.
+    let scanned = call(
+        &tools,
+        "godot_resave_resources",
+        json!({"project_path": root}),
+    )
+    .await;
+    assert!(!scanned.is_error, "{}", text_of(&scanned));
+    let uid = std::fs::read_to_string(root.join("tools/store_shot.gd.uid"))
+        .expect("Godot wrote a .uid for the script");
+
+    let created = call(
+        &tools,
+        "godot_create_scene",
+        json!({"scene_path": "res://tools/store_shot.tscn", "root_type": "StoreShot",
+               "project_path": root}),
+    )
+    .await;
+    assert!(!created.is_error, "{}", text_of(&created));
+    let body = std::fs::read_to_string(root.join("tools/store_shot.tscn")).unwrap();
+    assert!(body.contains(uid.trim()), "{body}");
+
+    std::fs::write(
+        root.join("tools/kid.tscn"),
+        "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n\n[node name=\"Kid\" type=\"Node2D\" parent=\".\"]\n",
+    )
+    .unwrap();
+    let attached = call(
+        &tools,
+        "godot_attach_script",
+        json!({"scene_path": "res://tools/kid.tscn", "node_path": "Kid",
+               "script_path": "res://tools/kid.gd", "project_path": root}),
+    )
+    .await;
+    assert!(!attached.is_error, "{}", text_of(&attached));
+
+    let loaded = call(
+        &tools,
+        "godot_run_script",
+        json!({"script": "res://scripts/load_shots.gd", "project_path": root, "timeout_seconds": 30}),
+    )
+    .await;
+    assert!(!loaded.is_error, "{}", text_of(&loaded));
+    let found: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("shots_out.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        found["res://tools/store_shot.tscn"], "Node res://tools/store_shot.gd store",
+        "{found}"
+    );
+    assert_eq!(
+        found["res://tools/kid.tscn"], "Node2D res://tools/kid.gd kid",
+        "{found}"
+    );
+}
+
 /// Without an editor, scene roots and resource classes are checked against the class list the
 /// engine gives: instantiable Node and Resource classes are taken, while an abstract class, a
 /// class of the other kind and an unknown name are refused, and nothing is written for them.
