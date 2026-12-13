@@ -9897,6 +9897,76 @@ async fn the_allowed_recordings_folder_is_created_when_it_does_not_exist_yet() {
     );
 }
 
+/// A path refused for any reason makes no folder, even one spelled inside the recordings folder
+/// the person allowed: neither one that climbs out with `..` nor one with the wrong extension,
+/// and not through a link beside the missing folder.
+#[tokio::test]
+async fn a_refused_movie_path_does_not_create_the_recordings_folder() {
+    let project = project_dir();
+    let parent = tempfile::tempdir().expect("parent");
+    let allowed = parent.path().join("movies").join("shorts");
+    let (godot, record) = recording_godot(project.path());
+    let tools = Arc::new(
+        ToolManager::new(BridgeClient::new(free_port()), CliRunner::new(godot))
+            .with_working_dir(project.path().to_path_buf())
+            .with_movie_dir(Some(allowed.clone())),
+    );
+    #[cfg(unix)]
+    {
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        std::os::unix::fs::symlink(elsewhere.path(), parent.path().join("link")).expect("symlink");
+    }
+    let mut refused_paths = vec![
+        format!("{}/../x.avi", allowed.display()),
+        allowed.join("clip.mp4").display().to_string(),
+        parent
+            .path()
+            .join("movies")
+            .join("shorts-old")
+            .join("x.avi")
+            .display()
+            .to_string(),
+    ];
+    if cfg!(unix) {
+        refused_paths.push(
+            parent
+                .path()
+                .join("link")
+                .join("x.avi")
+                .display()
+                .to_string(),
+        );
+    }
+    for requested in refused_paths {
+        let refused = Arc::clone(&tools)
+            .call_tool(
+                "godot_run_project",
+                json!({"mode": "process", "movie": {"path": requested}}),
+            )
+            .await;
+        assert!(refused.is_error, "{requested}: {}", text(&refused));
+        assert!(
+            !parent.path().join("movies").exists(),
+            "{requested} made a folder"
+        );
+    }
+    assert!(
+        !record.exists(),
+        "a refused movie request still launched Godot"
+    );
+
+    let output = allowed.join("take1.avi");
+    let result = Arc::clone(&tools)
+        .call_tool(
+            "godot_run_project",
+            json!({"mode": "process", "movie": {"path": output.display().to_string()}}),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert!(allowed.is_dir());
+    wait_for_file(&record).await;
+}
+
 #[tokio::test]
 async fn an_earlier_recording_is_replaced_only_when_asked() {
     let project = project_dir();

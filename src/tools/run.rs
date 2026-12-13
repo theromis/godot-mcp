@@ -518,27 +518,11 @@ fn movie_path(
         return Ok(path);
     }
     let absolute = Path::new(requested).is_absolute() && !requested.starts_with("res://");
-    if absolute && let Some(allowed) = allowed {
-        // The recordings folder may not exist yet: a path spelled inside it creates it, as the
-        // output folder is created, so that it can be resolved (links and all) like any other.
-        if !allowed.exists()
-            && Path::new(requested).starts_with(allowed)
-            && let Err(err) = std::fs::create_dir_all(allowed)
-        {
-            return Err(ToolResult::error(
-                format!(
-                    "movie.path cannot be used: the recordings folder {} does not exist and cannot be created: {err}",
-                    allowed.display()
-                ),
-                &[
-                    "Use a path inside the project, such as res://movies/clip.avi",
-                    "Ask the person to create that folder, or to point GODOT_MCP_MOVIE_DIR (or --movie-dir) at a folder that can be written, and reconnect the server",
-                ],
-            ));
-        }
-        if let Ok(path) = resolve_in_project(allowed, requested) {
-            return Ok(path);
-        }
+    if absolute
+        && let Some(allowed) = allowed
+        && let Some(path) = resolve_in_movie_dir(allowed, requested)
+    {
+        return Ok(path);
     }
     let reason = inside.err().unwrap_or_default();
     let allowed_sentence = match allowed {
@@ -552,6 +536,31 @@ fn movie_path(
             &allowed_sentence,
         ],
     ))
+}
+
+/// Resolves an absolute `requested` path inside the recordings folder `allowed`, which need not
+/// exist yet. Nothing is created here: a path refused later (a wrong extension, an earlier
+/// recording) must leave no folder behind, and the output folder is made before the run. The
+/// part of `allowed` that exists is checked the way `resolve_in_project` checks a project (links
+/// included); the missing folders under it cannot be links, so the path must spell them as
+/// `allowed` does.
+fn resolve_in_movie_dir(allowed: &Path, requested: &str) -> Option<PathBuf> {
+    let mut base = allowed;
+    // A link counts as existing, so it is checked rather than skipped.
+    while std::fs::symlink_metadata(base).is_err() {
+        base = base
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())?;
+    }
+    let path = resolve_in_project(base, requested).ok()?;
+    if base == allowed {
+        return Some(path);
+    }
+    let missing = allowed.strip_prefix(base).ok()?;
+    let inside = path
+        .strip_prefix(base)
+        .is_ok_and(|rest| rest.starts_with(missing));
+    inside.then_some(path)
 }
 
 /// The sentence of the run's answer that says what is being recorded and how to finish it.
