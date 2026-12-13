@@ -9858,6 +9858,46 @@ async fn a_movie_outside_the_project_needs_the_folder_the_person_allowed() {
 }
 
 #[tokio::test]
+async fn the_allowed_recordings_folder_is_created_when_it_does_not_exist_yet() {
+    let project = project_dir();
+    let parent = tempfile::tempdir().expect("parent");
+    let allowed = parent.path().join("movies");
+    let (godot, record) = recording_godot(project.path());
+    let tools = Arc::new(
+        ToolManager::new(BridgeClient::new(free_port()), CliRunner::new(godot))
+            .with_working_dir(project.path().to_path_buf())
+            .with_movie_dir(Some(allowed.clone())),
+    );
+
+    // A path elsewhere is still refused, and the refusal does not create the allowed folder.
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let refused = Arc::clone(&tools)
+        .call_tool(
+            "godot_run_project",
+            json!({"mode": "process", "movie": {"path": elsewhere.path().join("x.avi").display().to_string()}}),
+        )
+        .await;
+    assert!(refused.is_error, "{}", text(&refused));
+    assert!(!allowed.exists(), "a refused path created the folder");
+
+    let output = allowed.join("take1.avi");
+    let result = Arc::clone(&tools)
+        .call_tool(
+            "godot_run_project",
+            json!({"mode": "process", "movie": {"path": output.display().to_string()}}),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    assert!(allowed.is_dir());
+    // Windows quotes each argument of a batch file; compare the paths without the quotes.
+    let arguments = wait_for_file(&record).await.replace('"', "");
+    assert!(
+        arguments.contains(&format!("--write-movie {}", output.display())),
+        "{arguments}"
+    );
+}
+
+#[tokio::test]
 async fn an_earlier_recording_is_replaced_only_when_asked() {
     let project = project_dir();
     let (godot, record) = recording_godot(project.path());
