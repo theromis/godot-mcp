@@ -8,8 +8,13 @@ Releases 0.5.1 to 0.15.0 were built once per Godot version, from the branches `g
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-16
+
+A movie recording into a recordings folder that does not exist yet works, and an export is pointed at an existing folder only for a macOS `.app` preset. Both fixes are in the server; the addon has no change that needs an update.
+
 ### Fixed
 
+- `godot_run_project` `movie` with a `path` inside the folder set with `GODOT_MCP_MOVIE_DIR` creates that folder on the first recording, as the tool's schema promises. It was refused as "outside the project directory" while the folder did not exist yet, and the recovery step named the very folder that was used. A path that leaves the folder (`<dir>/../x.avi`) is still refused and creates nothing; a folder that cannot be created is named in the error.
 - `godot_export_project` takes an existing folder as `output_path` only for a macOS preset and a path ending in `.app`, where the export replaces the bundle. A preset of another platform, which cannot write a folder there, is refused as before with "is a folder", so an export cannot be pointed at a folder of the project that merely has `.app` in its name.
 
 ## [0.18.0] - 2026-12-10
@@ -521,7 +526,8 @@ part of every release), and note the behaviour changes below.
   property operations, viewport capture), headless CLI fallback for version, script validation
   and launching the editor.
 
-[Unreleased]: https://github.com/zeegzoog/godot-mcp/compare/v0.18.0...master
+[Unreleased]: https://github.com/zeegzoog/godot-mcp/compare/v0.19.0...master
+[0.19.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/zeegzoog/godot-mcp/compare/v0.16.0...v0.16.1
