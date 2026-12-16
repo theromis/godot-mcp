@@ -6985,6 +6985,35 @@ async fn a_stale_app_bundle_is_not_taken_for_a_new_export() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_tvos_project_only_export_reports_the_xcode_project_without_a_zip() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, _) = exporting_godot(
+        engine.path(),
+        r#"GODOT_MCP_PRESETS={"file_exists":true,"presets":[{"index":0,"name":"TV","platform":"tvOS","export_path":"build/Game.zip","options":{"application/export_project_only":true}}]}"#,
+        r#"d=$(dirname "$out"); mkdir -p "$d/Game.xcodeproj" && printf 'pbx' > "$d/Game.xcodeproj/project.pbxproj""#,
+    );
+    let cwd = tempfile::tempdir().expect("working dir");
+    let result = manager_in(cwd.path(), godot)
+        .call_tool(
+            "godot_export_project",
+            json!({"preset": "TV", "mode": "release", "project_path": project.path()}),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    let report: Value = serde_json::from_str(&text(&result)).expect("JSON report");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["output_kind"], "xcode_project");
+    assert!(
+        report["xcode_project"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("build/Game.xcodeproj")),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn an_ios_project_only_export_reports_the_xcode_project() {
     let project = project_dir();
     // A package from an earlier full export stays next to the new project.
