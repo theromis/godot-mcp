@@ -96,7 +96,7 @@ pub fn catalog() -> Vec<Tool> {
         ).destructive_idempotent(),
         super::tool(
             EXPORT,
-            "Exports headless with a preset: pack (.pck/.zip data, no template), release or debug (need export templates or custom_template options). Imports first unless import is false or the editor has the project open. Returns ok, path, size_bytes, exit code, duration, ERROR/WARNING lines, log tail; a missing preset or template, failed import, no output or timeout is an error. output_path must be in the project (folder created, file replaced); a macOS .app path is the bundle folder, an iOS/visionOS project-only export reports its .xcodeproj (output_kind). Runs alone in the project: waits for godot_run_script calls there.",
+            "Exports headless with a preset: pack (.pck/.zip data, no template), release or debug (need export templates or custom_template options). Imports first unless import is false or the editor has the project open. Returns ok, path, size_bytes, exit code, duration, ERROR/WARNING lines, log tail; a missing preset or template, failed import, no output or timeout is an error. output_path must be in the project (folder created, file replaced); a macOS .app path is the bundle folder, an iOS/tvOS/visionOS/watchOS project-only export reports its .xcodeproj (output_kind). Runs alone in the project: waits for godot_run_script calls there.",
             json!({
                 "preset": {"type": "string", "description": "Preset name (godot_list_export_presets)."},
                 "mode": {"type": "string", "enum": ["pack", "release", "debug"], "description": "pack (default): data only. release/debug: the game, with an export template."},
@@ -991,7 +991,7 @@ pub(super) fn tail(text: &str) -> String {
 struct ExportOutput {
     path: PathBuf,
     /// `file`, `app_bundle` (a macOS export to a `.app` path), `folder`, or `xcode_project`
-    /// (an iOS, visionOS or watchOS export with `application/export_project_only`, or made on a
+    /// (an iOS, tvOS, visionOS or watchOS export with `application/export_project_only`, or made on a
     /// host without Xcode: Godot leaves `<stem>.xcodeproj` next to the output and no package).
     kind: &'static str,
     /// The newest modification time in it, which an export moves forward.
@@ -1003,7 +1003,7 @@ struct ExportOutput {
 }
 
 /// Platforms whose export builds an Xcode project first (Godot's Apple embedded exporter).
-const XCODE_PLATFORMS: &[&str] = &["iOS", "visionOS", "watchOS"];
+const XCODE_PLATFORMS: &[&str] = &["iOS", "tvOS", "visionOS", "watchOS"];
 /// Entries an output folder is walked through at most, so a huge tree cannot stall the answer.
 const MAX_OUTPUT_ENTRIES: usize = 500_000;
 
