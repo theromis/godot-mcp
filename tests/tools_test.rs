@@ -1059,6 +1059,40 @@ async fn attach_script_without_an_editor_changes_the_scene_text() {
     }
 }
 
+/// Attaching another script replaces the first one's resource line; the scene stays whole.
+#[tokio::test]
+async fn replacing_an_attached_script_without_an_editor_keeps_the_scene_whole() {
+    let project = project_dir();
+    let root = project.path();
+    let scene = root.join("main.tscn");
+    for name in ["first.gd", "second.gd"] {
+        std::fs::write(root.join(name), "extends Node2D\n").expect("script");
+    }
+    let bare = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n";
+    std::fs::write(&scene, bare).expect("scene");
+    for script in ["res://first.gd", "res://second.gd"] {
+        let attached = call(
+            "godot_attach_script",
+            json!({"scene_path": "res://main.tscn", "node_path": ".", "script_path": script,
+                   "project_path": root}),
+        )
+        .await;
+        assert!(!attached.is_error, "{}", text(&attached));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&scene).expect("scene"),
+        "[gd_scene format=3]\n\n[ext_resource type=\"Script\" path=\"res://second.gd\" id=\"2_script\"]\n\n[node name=\"Main\" type=\"Node2D\"]\nscript = ExtResource(\"2_script\")\n"
+    );
+    let detached = call(
+        "godot_attach_script",
+        json!({"scene_path": "res://main.tscn", "node_path": ".", "script_path": "",
+               "project_path": root}),
+    )
+    .await;
+    assert!(!detached.is_error, "{}", text(&detached));
+    assert_eq!(std::fs::read_to_string(&scene).expect("scene"), bare);
+}
+
 #[tokio::test]
 async fn create_resource_without_an_editor_never_replaces_a_file() {
     let project = project_dir();

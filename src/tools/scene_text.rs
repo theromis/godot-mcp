@@ -88,46 +88,228 @@ pub fn set_node_script(
     node_path: &str,
     script: Option<&ScriptRef>,
 ) -> Result<ScriptEdit, String> {
-    if !text.starts_with("[gd_scene") {
-        return Err("the file is not a text scene: it does not start with [gd_scene".into());
-    }
-    let starts = line_starts_outside_strings(text);
-    let sections: Vec<usize> = starts
-        .iter()
-        .copied()
-        .filter(|&at| text[at..].starts_with('['))
-        .collect();
-    let section_end = |at: usize| {
-        sections
-            .iter()
-            .copied()
-            .find(|&next| next > at)
-            .unwrap_or(text.len())
-    };
+    let scene = Scene::read(text)?;
     let wanted = normalize_node_path(node_path);
-    let mut target: Option<(usize, Header)> = None;
-    let mut found_paths = Vec::new();
-    for &at in &sections {
-        let header = Header::parse(header_line(text, at))?;
-        if header.tag != "node" {
-            continue;
-        }
-        let Some(name) = header.get("name") else {
-            return Err("a [node] section has no name".into());
-        };
-        let path = match header.get("parent") {
-            None => ".".to_string(),
-            Some(".") => name.to_string(),
-            Some(parent) => format!("{parent}/{name}"),
-        };
-        if path == wanted {
-            target = Some((at, header));
-            break;
-        }
-        found_paths.push(path);
+    let node_at = scene.node(&wanted)?;
+    let node_type = scene.node_type(node_at, &wanted)?;
+    let current = scene.script_line(node_at);
+    let ext = scene.ext_resources();
+    let newline = if first_line(text).ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let listed = script.and_then(|script| {
+        ext.iter()
+            .find(|resource| resource.path == Some(script.res_path.as_str()))
+    });
+    let id = script.map(|_| match listed {
+        Some(resource) => resource.id.to_string(),
+        None => free_script_id(&ext),
+    });
+    if current.map(|(_, id)| id) == id.as_deref().map(Some) {
+        return Ok(ScriptEdit {
+            text: text.to_string(),
+            node_path: wanted,
+            node_type,
+            changed: false,
+        });
     }
-    let Some((node_at, header)) = target else {
-        return Err(format!(
+
+    let mut changes: Vec<Change> = Vec::new();
+    let mut added_resources: i64 = 0;
+    // The old script's resource, when this node is the only one that refers to it.
+    let unused = current.and_then(|(_, id)| id).and_then(|id| {
+        let reference = format!("ExtResource(\"{id}\")");
+        let alone = text.matches(&reference).count() == 1;
+        ext.iter().find(|resource| alone && resource.id == id)
+    });
+    let missing = match (script, &id, listed) {
+        (Some(script), Some(id), None) => Some(format!("{}{newline}", script.ext_resource(id))),
+        _ => None,
+    };
+    match (missing, unused, ext.last()) {
+        (None, None, _) => {}
+        (Some(line), Some(old), _) => changes.push((old.at, line_end(text, old.at), line)),
+        (None, Some(old), _) => {
+            let mut end = line_end(text, old.at);
+            // A resource alone between blank lines takes one of them along.
+            if text[..old.at].ends_with(&newline.repeat(2)) && text[end..].starts_with(newline) {
+                end += newline.len();
+            }
+            changes.push((old.at, end, String::new()));
+            added_resources = -1;
+        }
+        (Some(line), None, Some(last)) => {
+            let at = line_end(text, last.at);
+            changes.push((at, at, line));
+            added_resources = 1;
+        }
+        (Some(line), None, None) => {
+            // Right before the first section after the header.
+            let at = scene.sections.get(1).map_or(text.len(), |(at, _)| *at);
+            changes.push((at, at, format!("{line}{newline}")));
+            added_resources = 1;
+        }
+    }
+    let line = id.map_or_else(String::new, |id| {
+        format!("script = ExtResource(\"{id}\"){newline}")
+    });
+    match current {
+        Some((at, _)) => changes.push((at, line_end(text, at), line)),
+        None => {
+            let at = line_end(text, node_at);
+            // The node may be the last line of a file that does not end in a line break.
+            let lead = if text[..at].ends_with('\n') {
+                ""
+            } else {
+                newline
+            };
+            changes.push((at, at, format!("{lead}{line}")));
+        }
+    }
+
+    if added_resources != 0
+        && let Some((from, to, steps)) = load_steps(first_line(text))
+    {
+        let next = (steps + added_resources).max(1);
+        changes.push((from, to, next.to_string()));
+    }
+    let result = apply_changes(text, changes)?;
+    check_result(
+        &result,
+        scene
+            .sections
+            .len()
+            .saturating_add_signed(added_resources as isize),
+        &wanted,
+        script.map(|script| script.res_path.as_str()),
+    )?;
+    Ok(ScriptEdit {
+        text: result,
+        node_path: wanted,
+        node_type,
+        changed: true,
+    })
+}
+
+/// A replacement of the bytes from the first offset up to the second.
+type Change = (usize, usize, String);
+
+/// `text` with every change made. Changes that overlap are refused: one would cut into what the
+/// other wrote.
+fn apply_changes(text: &str, mut changes: Vec<Change>) -> Result<String, String> {
+    changes.sort_by_key(|(from, to, _)| (*from, *to));
+    if changes.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err("two changes to the scene text overlap".into());
+    }
+    let mut result = text.to_string();
+    for (from, to, replacement) in changes.into_iter().rev() {
+        result.replace_range(from..to, &replacement);
+    }
+    Ok(result)
+}
+
+/// Reads a changed scene again before it is written: it must have the expected number of
+/// sections, and the node must carry the wanted script, or none.
+fn check_result(
+    text: &str,
+    sections: usize,
+    node_path: &str,
+    script: Option<&str>,
+) -> Result<(), String> {
+    let damaged = |what: String| format!("the change would damage the scene: {what}");
+    let scene = Scene::read(text).map_err(damaged)?;
+    if scene.sections.len() != sections {
+        return Err(damaged(format!(
+            "it would have {} sections instead of {sections}",
+            scene.sections.len()
+        )));
+    }
+    let node_at = scene.node(node_path).map_err(damaged)?;
+    let carried = scene.script_line(node_at).map(|(_, id)| {
+        scene
+            .ext_resources()
+            .iter()
+            .find(|resource| Some(resource.id) == id)
+            .and_then(|resource| resource.path)
+    });
+    if carried != script.map(Some) {
+        return Err(damaged(format!(
+            "{node_path} would not carry the script {}",
+            script.unwrap_or("(none)")
+        )));
+    }
+    Ok(())
+}
+
+/// An id no `ext_resource` of the scene has.
+fn free_script_id(ext: &[ExtResource<'_>]) -> String {
+    let mut n = ext.len() + 1;
+    loop {
+        let id = format!("{n}_script");
+        if !ext.iter().any(|resource| resource.id == id) {
+            return id;
+        }
+        n += 1;
+    }
+}
+
+/// An `ext_resource` section: where it starts, its id and its path.
+#[derive(Clone, Copy)]
+struct ExtResource<'a> {
+    at: usize,
+    id: &'a str,
+    path: Option<&'a str>,
+}
+
+/// A text scene as its section headers: where each section starts, and what its header says.
+struct Scene<'a> {
+    text: &'a str,
+    /// Every line that starts outside a string.
+    starts: Vec<usize>,
+    sections: Vec<(usize, Header)>,
+}
+
+impl<'a> Scene<'a> {
+    fn read(text: &'a str) -> Result<Self, String> {
+        if !text.starts_with("[gd_scene") {
+            return Err("the file is not a text scene: it does not start with [gd_scene".into());
+        }
+        let starts = line_starts_outside_strings(text);
+        let sections = starts
+            .iter()
+            .filter(|&&at| text[at..].starts_with('['))
+            .map(|&at| Ok((at, Header::parse(header_line(text, at))?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            text,
+            starts,
+            sections,
+        })
+    }
+
+    /// Where the section starts that declares the node at `wanted` (a normalized path).
+    fn node(&self, wanted: &str) -> Result<usize, String> {
+        let mut found_paths = Vec::new();
+        for (at, header) in &self.sections {
+            if header.tag != "node" {
+                continue;
+            }
+            let Some(name) = header.get("name") else {
+                return Err("a [node] section has no name".into());
+            };
+            let path = match header.get("parent") {
+                None => ".".to_string(),
+                Some(".") => name.to_string(),
+                Some(parent) => format!("{parent}/{name}"),
+            };
+            if path == wanted {
+                return Ok(*at);
+            }
+            found_paths.push(path);
+        }
+        Err(format!(
             "no node at path {wanted:?} is declared in the scene (it has {})",
             found_paths
                 .iter()
@@ -135,140 +317,62 @@ pub fn set_node_script(
                 .map(|path| format!("{path:?}"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        ));
-    };
-    let node_type = match (header.get("type"), header.has("instance")) {
-        (Some(kind), _) => kind.to_string(),
-        (None, true) => "instance".to_string(),
-        (None, false) => {
-            return Err(format!(
-                "the node at {wanted:?} belongs to an instanced scene (its section only overrides values), so its script is set in that scene or in the editor"
-            ));
-        }
-    };
+        ))
+    }
 
-    // The node's current `script = ...` line, if any.
-    let body_start = line_end(text, node_at);
-    let body_end = section_end(node_at);
-    let current = starts
-        .iter()
-        .copied()
-        .filter(|&at| at >= body_start && at < body_end)
-        .find(|&at| property_name(&text[at..line_end(text, at)]) == Some("script"))
-        .map(|at| {
-            let line = text[at..line_end(text, at)].trim_end();
-            let value = line.split_once('=').map_or("", |(_, value)| value.trim());
-            (at, ext_resource_id(value).map(str::to_string))
-        });
-
-    // The ext_resource sections, as (start, id, path).
-    let mut ext = Vec::new();
-    for &at in &sections {
-        let header = Header::parse(header_line(text, at))?;
-        if header.tag == "ext_resource"
-            && let Some(id) = header.get("id")
-        {
-            ext.push((at, id.to_string(), header.get("path").map(str::to_string)));
+    /// The type the section at `at` declares for its node, or `instance` for an instanced scene.
+    fn node_type(&self, at: usize, node_path: &str) -> Result<String, String> {
+        let header = self
+            .sections
+            .iter()
+            .find(|(start, _)| *start == at)
+            .map(|(_, header)| header);
+        match header.map(|header| (header.get("type"), header.has("instance"))) {
+            Some((Some(kind), _)) => Ok(kind.to_string()),
+            Some((None, true)) => Ok("instance".to_string()),
+            _ => Err(format!(
+                "the node at {node_path:?} belongs to an instanced scene (its section only overrides values), so its script is set in that scene or in the editor"
+            )),
         }
     }
 
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut load_steps_delta: i64 = 0;
-    let old_id = current.as_ref().and_then(|(_, id)| id.clone());
-    match script {
-        Some(script) => {
-            let existing = ext
-                .iter()
-                .find(|(_, _, path)| path.as_deref() == Some(script.res_path.as_str()));
-            let id = match existing {
-                Some((_, id, _)) => id.clone(),
-                None => {
-                    let mut n = ext.len() + 1;
-                    let id = loop {
-                        let id = format!("{n}_script");
-                        if !ext.iter().any(|(_, other, _)| *other == id) {
-                            break id;
-                        }
-                        n += 1;
-                    };
-                    let line = script.ext_resource(&id);
-                    match ext.last() {
-                        Some((at, _, _)) => {
-                            let end = line_end(text, *at);
-                            edits.push((end, end, format!("{line}\n")));
-                        }
-                        None => {
-                            // Right before the first section after the header.
-                            let at = sections.get(1).copied().unwrap_or(text.len());
-                            edits.push((at, at, format!("{line}\n\n")));
-                        }
-                    }
-                    load_steps_delta += 1;
-                    id
-                }
-            };
-            if old_id.as_deref() == Some(id.as_str()) {
-                return Ok(ScriptEdit {
-                    text: text.to_string(),
-                    node_path: wanted,
-                    node_type,
-                    changed: false,
-                });
-            }
-            let line = format!("script = ExtResource(\"{id}\")\n");
-            match &current {
-                Some((at, _)) => edits.push((*at, line_end(text, *at), line)),
-                None => edits.push((body_start, body_start, line)),
-            }
-        }
-        None => match &current {
-            None => {
-                return Ok(ScriptEdit {
-                    text: text.to_string(),
-                    node_path: wanted,
-                    node_type,
-                    changed: false,
-                });
-            }
-            Some((at, _)) => edits.push((*at, line_end(text, *at), String::new())),
-        },
+    /// The `script = ...` line of the section at `at`: where it starts, and the id of the
+    /// `ext_resource` it names (`None` for a script built into the scene).
+    fn script_line(&self, at: usize) -> Option<(usize, Option<&'a str>)> {
+        let body_end = self
+            .sections
+            .iter()
+            .map(|(start, _)| *start)
+            .find(|&start| start > at)
+            .unwrap_or(self.text.len());
+        let line = |start: usize| &self.text[start..line_end(self.text, start)];
+        self.starts
+            .iter()
+            .copied()
+            .filter(|&start| start > at && start < body_end)
+            .find(|&start| property_name(line(start)) == Some("script"))
+            .map(|start| {
+                let value = line(start).trim_end().split_once('=');
+                (
+                    start,
+                    ext_resource_id(value.map_or("", |(_, value)| value.trim())),
+                )
+            })
     }
 
-    // Drop the old script's ext_resource once nothing refers to it.
-    if let Some(old_id) = &old_id
-        && let Some((at, _, _)) = ext.iter().find(|(_, id, _)| id == old_id)
-    {
-        let reference = format!("ExtResource(\"{old_id}\")");
-        if text.matches(&reference).count() == 1 {
-            // A resource alone between blank lines takes one of them along.
-            let mut end = line_end(text, *at);
-            if text[..*at].ends_with("\n\n") && text[end..].starts_with('\n') {
-                end += 1;
-            }
-            edits.push((*at, end, String::new()));
-            load_steps_delta -= 1;
-        }
+    fn ext_resources(&self) -> Vec<ExtResource<'_>> {
+        self.sections
+            .iter()
+            .filter(|(_, header)| header.tag == "ext_resource")
+            .filter_map(|(at, header)| {
+                Some(ExtResource {
+                    at: *at,
+                    id: header.get("id")?,
+                    path: header.get("path"),
+                })
+            })
+            .collect()
     }
-
-    if load_steps_delta != 0 {
-        let header_end = line_end(text, 0);
-        if let Some((from, to, steps)) = load_steps(&text[..header_end]) {
-            let next = (steps + load_steps_delta).max(1);
-            edits.push((from, to, next.to_string()));
-        }
-    }
-
-    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    let mut result = text.to_string();
-    for (from, to, replacement) in edits {
-        result.replace_range(from..to, &replacement);
-    }
-    Ok(ScriptEdit {
-        text: result,
-        node_path: wanted,
-        node_type,
-        changed: true,
-    })
 }
 
 /// "." for the root, otherwise the path without a leading "./" or trailing "/".
@@ -313,6 +417,11 @@ fn line_end(text: &str, at: usize) -> usize {
 
 fn header_line(text: &str, at: usize) -> &str {
     text[at..line_end(text, at)].trim_end()
+}
+
+/// The file's first line, its line break included.
+fn first_line(text: &str) -> &str {
+    &text[..line_end(text, 0)]
 }
 
 /// The property a body line sets (`name = value`), if it is one.
@@ -380,6 +489,10 @@ impl Header {
                 return Err(malformed());
             }
             i += 1;
+            // Godot writes `binds= [...]`, with a space.
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
             let value = if chars.get(i) == Some(&'"') {
                 i += 1;
                 let mut value = String::new();
@@ -414,7 +527,8 @@ impl Header {
                 }
                 value
             } else {
-                // A bare value such as 3 or ExtResource("1"): up to a space outside parentheses.
+                // A bare value such as 3, ExtResource("1") or ["a", "b"]: up to a space outside
+                // brackets.
                 let start = i;
                 let mut depth = 0usize;
                 let mut quoted = false;
@@ -428,9 +542,9 @@ impl Header {
                         }
                     } else if c == '"' {
                         quoted = true;
-                    } else if c == '(' {
+                    } else if matches!(c, '(' | '[' | '{') {
                         depth += 1;
-                    } else if c == ')' {
+                    } else if matches!(c, ')' | ']' | '}') {
                         depth = depth.saturating_sub(1);
                     } else if c.is_whitespace() && depth == 0 {
                         break;
@@ -505,10 +619,104 @@ mod tests {
         let edit = set_node_script(text, "Kid", Some(&script("res://new.gd", None))).expect("edit");
         assert_eq!(
             edit.text,
-            "[gd_scene load_steps=3 format=3 uid=\"uid://s\"]\n\n[ext_resource type=\"Texture2D\" path=\"res://i.png\" id=\"2_tex\"]\n[ext_resource type=\"Script\" path=\"res://new.gd\" id=\"3_script\"]\n\n[node name=\"Root\" type=\"Node2D\"]\ntext = \"line\n[node name=\\\"Fake\\\"]\"\n\n[node name=\"Kid\" type=\"Sprite2D\" parent=\".\"]\nscript = ExtResource(\"3_script\")\ntexture = ExtResource(\"2_tex\")\n"
+            "[gd_scene load_steps=3 format=3 uid=\"uid://s\"]\n\n[ext_resource type=\"Script\" path=\"res://new.gd\" id=\"3_script\"]\n[ext_resource type=\"Texture2D\" path=\"res://i.png\" id=\"2_tex\"]\n\n[node name=\"Root\" type=\"Node2D\"]\ntext = \"line\n[node name=\\\"Fake\\\"]\"\n\n[node name=\"Kid\" type=\"Sprite2D\" parent=\".\"]\nscript = ExtResource(\"3_script\")\ntexture = ExtResource(\"2_tex\")\n"
         );
         // A line inside a string is not a node.
         assert!(set_node_script(text, "Fake", None).is_err());
+    }
+
+    /// The line of the replaced script's resource is rewritten where it stands, so nothing else
+    /// in the file moves: whatever its line ends, and wherever the resource is listed.
+    #[test]
+    fn replacing_a_script_rewrites_its_resource_in_place() {
+        let head = "[gd_scene load_steps=2 format=3]\n\n";
+        let old = "[ext_resource type=\"Script\" path=\"res://old.gd\" id=\"1_old\"]\n";
+        let texture = "[ext_resource type=\"Texture2D\" path=\"res://i.png\" id=\"2_tex\"]\n";
+        let root = "\n[node name=\"Root\" type=\"Sprite2D\"]\nscript = ExtResource(\"1_old\")\n";
+        let uses = "texture = ExtResource(\"2_tex\")\n";
+        for (scene, id) in [
+            (format!("{head}{old}{root}"), "2_script"),
+            (format!("{head}{old}{texture}{root}{uses}"), "3_script"),
+            (format!("{head}{texture}{old}{root}{uses}"), "3_script"),
+        ] {
+            for newline in ["\n", "\r\n"] {
+                let text = scene.replace('\n', newline);
+                let edit =
+                    set_node_script(&text, ".", Some(&script("res://new.gd", None))).expect("edit");
+                assert_eq!(
+                    edit.text,
+                    text.replace("res://old.gd", "res://new.gd")
+                        .replace("1_old", id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_scene_with_windows_line_ends_keeps_them() {
+        let bare = "[gd_scene format=3]\r\n\r\n[node name=\"Root\" type=\"Node\"]\r\n";
+        let attached = set_node_script(bare, ".", Some(&script("res://a.gd", None))).expect("edit");
+        assert_eq!(
+            attached.text,
+            "[gd_scene format=3]\r\n\r\n[ext_resource type=\"Script\" path=\"res://a.gd\" id=\"1_script\"]\r\n\r\n[node name=\"Root\" type=\"Node\"]\r\nscript = ExtResource(\"1_script\")\r\n"
+        );
+        let detached = set_node_script(&attached.text, ".", None).expect("detach");
+        assert_eq!(detached.text, bare);
+    }
+
+    /// Godot writes lists in section headers, and a space after `binds=`.
+    #[test]
+    fn a_header_with_lists_is_read() {
+        let text = "[gd_scene format=3]\n\n[node name=\"Root\" type=\"Node\" groups=[\"a b\", \"c]\"]]\n\n[node name=\"Kid\" type=\"Node\" parent=\".\" groups=[\"a b\", \"d\"]]\n\n[connection signal=\"ready\" from=\".\" to=\"Kid\" method=\"_on\" binds= [1, {\"k\": \"v w\"}]]\n";
+        let edit = set_node_script(text, "Kid", Some(&script("res://a.gd", None))).expect("edit");
+        assert_eq!(edit.node_type, "Node");
+        assert!(
+            edit.text
+                .contains("\"d\"]]\nscript = ExtResource(\"1_script\")\n"),
+            "{}",
+            edit.text
+        );
+    }
+
+    #[test]
+    fn a_node_on_an_unfinished_last_line_gets_a_script_line_of_its_own() {
+        let text = "[gd_scene format=3]\n\n[node name=\"Root\" type=\"Node\"]";
+        let edit = set_node_script(text, ".", Some(&script("res://a.gd", None))).expect("edit");
+        assert!(
+            edit.text.ends_with(
+                "\n\n[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(\"1_script\")\n"
+            ),
+            "{}",
+            edit.text
+        );
+    }
+
+    /// Two changes to the same bytes would write a damaged file, so they are refused.
+    #[test]
+    fn overlapping_changes_are_refused() {
+        let change = |from: usize, to: usize, text: &str| (from, to, text.to_string());
+        assert_eq!(
+            apply_changes("abcdef", vec![change(4, 5, "X"), change(1, 1, "Y")]).as_deref(),
+            Ok("aYbcdXf")
+        );
+        assert_eq!(
+            apply_changes("abcdef", vec![change(1, 3, ""), change(3, 3, "Z")]).as_deref(),
+            Ok("aZdef")
+        );
+        assert!(apply_changes("abcdef", vec![change(1, 4, ""), change(3, 3, "Z")]).is_err());
+    }
+
+    /// The changed text is read again before it is returned: a scene that lost a section, or
+    /// whose node does not carry the wanted script, is never written.
+    #[test]
+    fn a_changed_scene_is_read_back() {
+        let good = "[gd_scene format=3]\n\n[ext_resource type=\"Script\" path=\"res://a.gd\" id=\"1\"]\n\n[node name=\"Root\" type=\"Node\"]\nscript = ExtResource(\"1\")\n";
+        assert_eq!(check_result(good, 3, ".", Some("res://a.gd")), Ok(()));
+        assert!(check_result(good, 3, ".", Some("res://b.gd")).is_err());
+        assert!(check_result(good, 3, ".", None).is_err());
+        assert!(check_result(good, 4, ".", Some("res://a.gd")).is_err());
+        let lost_bracket = good.replace("[ext_resource", "ext_resource");
+        assert!(check_result(&lost_bracket, 2, ".", Some("res://a.gd")).is_err());
     }
 
     #[test]
