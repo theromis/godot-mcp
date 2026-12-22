@@ -5,7 +5,7 @@ use crate::error::McpError;
 use crate::godot::GameHub;
 use crate::journal::EvidenceKind;
 use crate::lsp::LspHub;
-use crate::paths::{is_valid_identifier, res_display, resolve_in_project};
+use crate::paths::{is_valid_identifier, res_display, resolve_new_file};
 use crate::protocol::{Tool, ToolAnnotations, ToolContent, ToolResult};
 use crate::validation::{
     MAX_EXACT_INTEGER, inexact_integer, validate_arguments, whole_floats_to_integers,
@@ -421,7 +421,7 @@ impl ToolManager {
             Ok(project) => project,
             Err(result) => return result,
         };
-        let target = match resolve_in_project(&project.dir, file_path) {
+        let target = match resolve_new_file(&project.dir, file_path) {
             Ok(target) => target,
             Err(problem) => {
                 return ToolResult::error(

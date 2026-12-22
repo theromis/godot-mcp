@@ -10772,6 +10772,8 @@ async fn a_destination_name_godot_cannot_store_is_refused() {
         "res://b>.gd",
         "res://b%.gd",
         "res://b%20.gd",
+        "res://nul.gd",
+        "res://aux/b.gd",
     ] {
         let refused = mv(to).await;
         assert!(refused.is_error, "{to:?}: {}", text(&refused));
@@ -10784,7 +10786,7 @@ async fn a_destination_name_godot_cannot_store_is_refused() {
         let reason = if cfg!(windows) && to == "res://b:c.gd" {
             "outside the project"
         } else {
-            "cannot be used in a file name"
+            "cannot be used as a file name"
         };
         assert!(
             text(&refused).contains(reason),
@@ -11183,4 +11185,130 @@ async fn a_setting_that_would_become_another_number_is_refused_with_and_without_
         written.contains("ids/steam=9007199254740993\n"),
         "{written}"
     );
+}
+/// Every tool that writes a new file into the project refuses a name Godot cannot store or a file
+/// system reads as another file, Godot's own cache folder and a `user://` path, before it writes
+/// anything. `a.txt:b.tscn` used to be "created" as a hidden stream of `a.txt` on Windows.
+#[tokio::test]
+async fn a_new_file_gets_a_name_every_system_reads_as_written() {
+    let project = project_dir();
+    let root = project.path();
+    std::fs::write(root.join("a.txt"), "keep").expect("a.txt");
+    std::fs::create_dir(root.join("zones")).expect("zones");
+    std::fs::write(root.join("zones/z.tscn"), "[gd_scene format=3]\n").expect("zone");
+    let engine = tempfile::tempdir().expect("engine dir");
+    let cwd = tempfile::tempdir().expect("working dir");
+    let manager = checked_manager(cwd.path(), common::classifying_godot(engine.path()));
+    let snapshot = || {
+        walk(root)
+            .into_iter()
+            .map(|entry| (entry.clone(), std::fs::read(&entry).expect("readable")))
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+
+    type Args = fn(&str) -> Value;
+    let creating: [(&str, &str, Args); 5] = [
+        (
+            "godot_create_scene",
+            "tscn",
+            |path| json!({"scene_path": path, "root_type": "Node"}),
+        ),
+        (
+            "godot_create_resource",
+            "tres",
+            |path| json!({"resource_path": path, "class_name": "Curve"}),
+        ),
+        (
+            "godot_create_script",
+            "gd",
+            |path| json!({"script_path": path}),
+        ),
+        (
+            "godot_create_shader",
+            "gdshader",
+            |path| json!({"shader_path": path, "code": "shader_type canvas_item;\n"}),
+        ),
+        (
+            "godot_world_map",
+            "png",
+            |path| json!({"dir": "res://zones", "output_path": path}),
+        ),
+    ];
+    let writing: [(&str, &str, Args); 1] = [(
+        "godot_run_project",
+        "avi",
+        |path| json!({"mode": "process", "movie": {"path": path}}),
+    )];
+    // Names no tool may write, then names only Godot's own files must not have.
+    let everywhere = [
+        ("res://a.txt:b", "a.txt:b"),
+        ("res://folder./b", "folder."),
+        ("res://LEVELS~1/b", "LEVELS~1"),
+        ("res://con", "device"),
+        ("res://sub/NUL.old", "device"),
+        ("res://com7/b", "device"),
+        ("res://.godot/b", ".godot folder"),
+        ("res://.GODOT/b", ".godot folder"),
+        ("user://b", "user://"),
+    ];
+    let godot_files = [
+        ("res://a?b", "'?'"),
+        ("res://odd%name", "'%'"),
+        ("res://line\nbreak", "'\\n'"),
+        ("res://new/ b", "space"),
+    ];
+    for (tool, extension, args) in creating.iter().chain(&writing) {
+        let mut cases = everywhere.to_vec();
+        if *tool != "godot_run_project" {
+            cases.extend(godot_files);
+        }
+        for (path, needle) in cases {
+            let mut args = args(&format!("{path}.{extension}"));
+            args["project_path"] = json!(root);
+            let refused = Arc::clone(&manager).call_tool(tool, args.clone()).await;
+            assert!(refused.is_error, "{tool} {args}: {}", text(&refused));
+            assert!(
+                text(&refused).contains(needle),
+                "{tool} {args}: {}",
+                text(&refused)
+            );
+            assert!(snapshot() == before, "{tool} {args} wrote a file");
+        }
+    }
+
+    // A folder that has such a name already is used as it is.
+    std::fs::create_dir(root.join("odd%dir")).expect("odd folder");
+    let made = manager
+        .call_tool(
+            "godot_create_scene",
+            json!({"scene_path": "res://odd%dir/b.tscn", "root_type": "Node", "project_path": root}),
+        )
+        .await;
+    assert!(!made.is_error, "{}", text(&made));
+    assert!(root.join("odd%dir/b.tscn").is_file());
+}
+
+/// A new project's folder gets a name every system reads as written too.
+#[tokio::test]
+async fn a_new_project_is_not_made_in_a_folder_named_like_a_device() {
+    let parent = tempfile::tempdir().expect("parent");
+    for (folder, needle) in [
+        ("aux", "device"),
+        ("games./one", "games."),
+        ("a.txt:b", "a.txt:b"),
+    ] {
+        let refused = call(
+            "godot_create_project",
+            json!({"project_path": parent.path().join(folder), "name": "Game"}),
+        )
+        .await;
+        assert!(refused.is_error, "{folder}: {}", text(&refused));
+        assert!(
+            text(&refused).contains(needle),
+            "{folder}: {}",
+            text(&refused)
+        );
+        assert_eq!(walk(parent.path()), Vec::<PathBuf>::new(), "{folder}");
+    }
 }

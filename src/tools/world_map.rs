@@ -11,7 +11,7 @@
 //! tile rather than by the whole world.
 
 use super::ToolManager;
-use crate::paths::{res_display, resolve_in_project, skipped_by_godot};
+use crate::paths::{res_display, resolve_in_project, resolve_new_file, skipped_by_godot};
 use crate::protocol::{Tool, ToolContent, ToolResult};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -219,7 +219,7 @@ pub(crate) fn reply_options(project: &Path, args: &Value) -> Result<ReplyOptions
             let requested = value
                 .as_str()
                 .ok_or("output_path must be a res:// path of a .png file")?;
-            let file = resolve_in_project(project, requested)
+            let file = resolve_new_file(project, requested)
                 .map_err(|problem| format!("output_path: {problem}"))?;
             let is_png = file
                 .extension()
@@ -884,6 +884,14 @@ mod tests {
             (json!({"output_path": "res://../world.png"}), "output_path:"),
             (json!({"output_path": "/tmp/world.png"}), "output_path:"),
             (json!({"output_path": "res://world.json"}), "end in .png"),
+            (
+                json!({"output_path": "res://note.txt:map.png"}),
+                "note.txt:map.png",
+            ),
+            (
+                json!({"output_path": "res://.godot/world.png"}),
+                ".godot folder",
+            ),
             (json!({"detail": "all"}), "detail must be"),
         ] {
             let problem = reply_options(dir.path(), &args).expect_err(&args.to_string());

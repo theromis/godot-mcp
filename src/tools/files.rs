@@ -12,7 +12,7 @@ use super::reference_kind::{Kind, classify_script};
 use super::{EditorChoice, ToolManager};
 use crate::bridge_protocol::for_editor;
 use crate::error::McpError;
-use crate::paths::{res_display, resolve_in_project};
+use crate::paths::{is_alias, res_display, resolve_in_project};
 use crate::protocol::{Tool, ToolResult};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -388,7 +388,12 @@ pub(super) fn protected(res_path: &str) -> Option<String> {
     // Windows and macOS file systems ignore case, so res://Project.godot is project.godot there.
     let res_path = res_path.to_lowercase();
     let res_path = res_path.as_str();
-    if is_alias(res_path) {
+    // The comparisons below cannot see through a name a file system reads as another one.
+    if res_path
+        .trim_start_matches("res://")
+        .split('/')
+        .any(is_alias)
+    {
         return Some("is spelled in a way a file system may read as another file (a trailing dot or space, ':' or '~1'); use the plain name".into());
     }
     if res_path == "res://project.godot" {
@@ -407,23 +412,6 @@ pub(super) fn protected(res_path: &str) -> Option<String> {
         );
     }
     None
-}
-
-/// Whether a segment of the path is one some file systems read as another file: a trailing dot
-/// or space, a stream (`:`) or a short name (`~1`). The comparisons in `protected` cannot see
-/// through those.
-fn is_alias(res_path: &str) -> bool {
-    res_path
-        .trim_start_matches("res://")
-        .split('/')
-        .any(|segment| {
-            segment.ends_with(['.', ' '])
-                || segment.contains(':')
-                || segment
-                    .as_bytes()
-                    .windows(2)
-                    .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
-        })
 }
 
 /// `protected` for the file a path really names: its canonical place inside the project, which

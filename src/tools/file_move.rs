@@ -21,7 +21,9 @@ use super::files::{
 use super::{EditorChoice, ToolManager};
 use crate::error::McpError;
 use crate::godot::{md5_hex, record_uids};
-use crate::paths::{move_name_problem, res_display, resolve_in_project, skipped_by_godot};
+use crate::paths::{
+    move_name_problem, res_display, resolve_in_project, skipped_by_godot, unusable_name,
+};
 use crate::protocol::{Tool, ToolResult};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -617,7 +619,8 @@ fn check_move(plan: &mut Plan, project: &Path, request: &Request) -> Option<Move
         plan.refuse(
             &from_res,
             format!(
-                "cannot move to {to_res:?}: the name {name:?} has {problem}, which cannot be used in a file name (Godot refuses : \\ ? * \" | % < >, control characters and leading or trailing spaces); pick another name"
+                "cannot move to {to_res:?}: {}",
+                unusable_name(&name, &problem)
             ),
         );
         return None;

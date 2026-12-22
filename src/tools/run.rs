@@ -8,7 +8,7 @@ use super::{
 use crate::error::McpError;
 use crate::godot::movie::{DEFAULT_MOVIE_FPS, MAX_MOVIE_FPS, MAX_MOVIE_FRAMES, Movie, MovieFormat};
 use crate::godot::{ProcessStart, stale_imports};
-use crate::paths::{resolve_in_project, same_directory};
+use crate::paths::{check_output, resolve_in_project, same_directory};
 use crate::protocol::ToolResult;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -499,18 +499,21 @@ fn movie_path(
     project: &Path,
     allowed: Option<&Path>,
 ) -> Result<PathBuf, ToolResult> {
-    let inside = resolve_in_project(project, requested);
-    if let Ok(path) = inside {
-        return Ok(path);
-    }
     let absolute = Path::new(requested).is_absolute() && !requested.starts_with("res://");
-    if absolute
-        && let Some(allowed) = allowed
-        && let Some(path) = resolve_in_movie_dir(allowed, requested)
-    {
-        return Ok(path);
-    }
-    let reason = inside.err().unwrap_or_default();
+    let found = match resolve_in_project(project, requested) {
+        Ok(path) => check_output(project, &path).map(|()| path),
+        Err(outside) => allowed
+            .filter(|_| absolute)
+            .and_then(|allowed| {
+                let path = resolve_in_movie_dir(allowed, requested)?;
+                Some(check_output(existing_part(allowed)?, &path).map(|()| path))
+            })
+            .unwrap_or(Err(outside)),
+    };
+    let reason = match found {
+        Ok(path) => return Ok(path),
+        Err(reason) => reason,
+    };
     let allowed_sentence = match allowed {
         Some(dir) => format!("Or write it inside the recordings folder this server allows, {}", usable_spelling(dir).display()),
         None => "To write outside the project, the person sets GODOT_MCP_MOVIE_DIR (or --movie-dir) in this server's configuration to the folder recordings may go to, and reconnects the server".to_string(),

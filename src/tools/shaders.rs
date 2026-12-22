@@ -12,6 +12,7 @@ use super::scripts::{
 use super::{EditorChoice, ToolManager, bridge_error_result, str_arg};
 use crate::bridge_protocol::for_editor;
 use crate::error::McpError;
+use crate::paths::check_new_file;
 use crate::protocol::{Tool, ToolResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -193,6 +194,12 @@ async fn create_file(tools: &ToolManager, args: &Value, code: &str) -> ToolResul
         Ok(located) => located,
         Err(result) => return result,
     };
+    if let Err(problem) = check_new_file(&project, &file) {
+        return ToolResult::error(
+            problem,
+            &["Use a res:// path or a path relative to the project directory"],
+        );
+    }
     let overwrite = args
         .get("overwrite")
         .and_then(Value::as_bool)

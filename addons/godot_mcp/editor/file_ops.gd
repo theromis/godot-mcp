@@ -273,19 +273,55 @@ func move_name_problem(from: String, to: String) -> PackedStringArray:
             return PackedStringArray([new[index], problem])
     return PackedStringArray()
 
+## Why no new file may be made at res_path, or "": a name Godot cannot store or a file system may
+## read as another file ("a.txt:b.tscn" is a hidden stream of a.txt on Windows), or Godot's own
+## cache folder. An entry that has such a name already may be used.
+## The server checks the files it writes itself the same way (check_new_file in src/paths.rs).
+func new_file_problem(res_path: String) -> String:
+    var folder: String = "res://"
+    for name: String in res_path.trim_prefix("res://").split("/", false):
+        if name == ".":
+            continue
+        if folder == "res://" and name.to_lower() == ".godot":
+            return "%s is in the .godot folder, which Godot manages itself; pick another folder" % _printable(res_path)
+        var problem: String = file_name_problem(name)
+        if problem.is_empty() and _is_alias(name):
+            problem = "is spelled in a way a file system may read as another file (a trailing dot or space, ':' or '~1')"
+        if not problem.is_empty() and not _holds_entry(folder, name):
+            return _unusable_name(name, problem)
+        folder = folder.path_join(name)
+    return ""
+
+## Whether folder lists an entry of exactly this name. Asking for the path itself would not tell:
+## Windows finds "folder" under "folder." and a stream of a.txt under "a.txt:b".
+func _holds_entry(folder: String, name: String) -> bool:
+    var dir: DirAccess = DirAccess.open(folder)
+    if dir == null:
+        return false
+    dir.include_hidden = true
+    return dir.get_directories().has(name) or dir.get_files().has(name)
+
+func _unusable_name(name: String, problem: String) -> String:
+    return "the name %s cannot be used as a file name: it %s; pick another name" % [_printable(name), problem]
+
 ## Why name, one segment of a path, cannot be a file or folder name written into Godot's text
-## files, or "": String.is_valid_filename(), and no control character anywhere (Godot allows one
-## inside a name, and a line break in a path written into a scene would start a new line of it).
+## files, or "" (the reason reads after "it"): String.is_valid_filename(), no control character
+## anywhere (Godot allows one inside a name, and a line break in a path written into a scene would
+## start a new line of it), and no name Windows keeps for a device, alone or with any extension.
 ## The server checks destinations the same way (file_name_problem in src/paths.rs).
 func file_name_problem(name: String) -> String:
     if name.is_empty():
-        return "an empty name"
+        return "is empty"
     for index: int in name.length():
         var code: int = name.unicode_at(index)
         if code < 32 or (code >= 127 and code < 160):
-            return "a control character (%d)" % code
+            return "contains a control character (%d)" % code
     if not name.is_valid_filename():
-        return "a character Godot refuses, or a leading or trailing space"
+        return "contains a character Godot refuses (: \\ ? * \" | % < >), or starts or ends with a space"
+    var stem: String = name.get_slice(".", 0).strip_edges(false, true).to_lower()
+    var port: bool = stem.length() == 4 and (stem.begins_with("com") or stem.begins_with("lpt")) and "0123456789¹²³".contains(stem[3])
+    if port or stem in ["con", "prn", "aux", "nul"]:
+        return "is a device name on Windows, where Godot cannot open such a file"
     return ""
 
 ## Why a path may never be deleted through this call, or "".
@@ -738,7 +774,7 @@ func move_check(bridge: Object, params: Dictionary) -> Dictionary:
             paths.append(from)
             var found: PackedStringArray = move_name_problem(from, to)
             if not found.is_empty():
-                _refuse(report, from, "cannot move to %s: the name %s has %s, which cannot be used in a file name (Godot refuses : \\ ? * \" | %% < >, control characters and leading or trailing spaces); pick another name" % [_printable(to), _printable(found[0]), found[1]])
+                _refuse(report, from, "cannot move to %s: %s" % [_printable(to), _unusable_name(found[0], found[1])])
     for key: String in ["rewrite", "binary"]:
         for item: Variant in params.get(key, []):
             paths.append(str(item))

@@ -2032,6 +2032,8 @@ func create_scene(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> vo
     if scene_path.is_empty() or not scene_path.ends_with(".tscn"):
         send_error(peer, cmd_id, "scene_path must be a res:// path ending in .tscn")
         return
+    if not _new_file_allowed(peer, cmd_id, scene_path):
+        return
     if FileAccess.file_exists(scene_path):
         send_error(peer, cmd_id, "Scene already exists: " + scene_path, "EXISTS")
         return
@@ -2229,6 +2231,8 @@ func create_shader(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> v
     if not params.has("code"):
         send_error(peer, cmd_id, "Missing code. Pass the whole shader source as code.")
         return
+    if not _new_file_allowed(peer, cmd_id, res_path):
+        return
     _send_result(peer, cmd_id, _shader_ops().create(res_path, str(params["code"]), bool(params.get("overwrite", false))))
 
 func read_shader(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void:
@@ -2270,6 +2274,13 @@ func delete_files(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> vo
     _send_result(peer, cmd_id, _file_ops().call("delete", self, params))
 
 ## Moves and deletions of project files; see editor/file_ops.gd.
+## True when a new file may be made at res_path; otherwise false, after an error reply was sent.
+func _new_file_allowed(peer: WebSocketPeer, cmd_id: String, res_path: String) -> bool:
+    var problem: String = _file_ops().call("new_file_problem", res_path)
+    if not problem.is_empty():
+        send_error(peer, cmd_id, problem)
+    return problem.is_empty()
+
 func _file_ops() -> RefCounted:
     if _file_ops_instance == null:
         _file_ops_instance = (load(FILE_OPS_PATH) as GDScript).new() as RefCounted
@@ -2356,6 +2367,8 @@ func create_resource(peer: WebSocketPeer, cmd_id: String, params: Dictionary) ->
     var resource_class: String = str(params.get("class_name", ""))
     if resource_path.is_empty():
         send_error(peer, cmd_id, "resource_path must be a res:// path")
+        return
+    if not _new_file_allowed(peer, cmd_id, resource_path):
         return
     # Saving over a file would replace it, also one the editor has open, without a way back.
     if FileAccess.file_exists(resource_path):

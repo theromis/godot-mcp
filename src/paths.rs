@@ -22,26 +22,66 @@ pub fn is_valid_identifier(name: &str) -> bool {
 const FORBIDDEN_IN_FILE_NAMES: &str = ":\\?*\"|%<>";
 
 /// Why `name`, one segment of a path, cannot be a file or folder name Godot stores in its text
-/// files, or `None` when it can. It is Godot's `String.is_valid_filename()` (no leading or
-/// trailing whitespace, none of `: \ ? * " | % < >`), and no control character anywhere, which
-/// Godot allows inside a name: a quote or a line break in a path written into a scene or
-/// project.godot would end the quoted value and turn the rest of the name into new lines of the
-/// file. The addon checks destinations the same way (`file_name_problem` in
-/// `editor/file_ops.gd`).
+/// files, or `None` when it can; the reason reads after "it". It is Godot's
+/// `String.is_valid_filename()` (no leading or trailing whitespace, none of `: \ ? * " | % < >`),
+/// no control character anywhere, which Godot allows inside a name (a quote or a line break in a
+/// path written into a scene or project.godot would end the quoted value and turn the rest of the
+/// name into new lines of the file), and no device name of Windows. The addon checks
+/// destinations the same way (`file_name_problem` in `editor/file_ops.gd`).
 pub fn file_name_problem(name: &str) -> Option<String> {
     if name.is_empty() {
-        return Some("an empty name".into());
+        return Some("is empty".into());
     }
     if let Some(bad) = name
         .chars()
         .find(|c| c.is_control() || FORBIDDEN_IN_FILE_NAMES.contains(*c))
     {
-        return Some(format!("{bad:?}"));
+        return Some(format!(
+            "contains {bad:?} (Godot refuses : \\ ? * \" | % < > and control characters)"
+        ));
     }
     if name.starts_with(|c: char| c <= ' ') || name.ends_with(|c: char| c <= ' ') {
-        return Some("a leading or trailing space".into());
+        return Some("starts or ends with a space".into());
     }
-    None
+    device_problem(name)
+}
+
+/// Why `name` is no name for a file on Windows, or `None`: it is one Windows keeps for a device,
+/// alone or with any extension. Godot opens no file and makes no folder of such a name there.
+fn device_problem(name: &str) -> Option<String> {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_ascii_lowercase();
+    let port = |kind: &str| {
+        stem.strip_prefix(kind).is_some_and(|number| {
+            let mut digits = number.chars();
+            matches!(digits.next(), Some('0'..='9' | '¹' | '²' | '³')) && digits.next().is_none()
+        })
+    };
+    let device =
+        matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || port("com") || port("lpt");
+    device.then(|| "is a device name on Windows, where Godot cannot open such a file".into())
+}
+
+/// Whether some file systems read `name`, one segment of a path, as another entry than the one it
+/// spells: a trailing dot or space, a stream (`:`) or a short name (`~1`).
+pub fn is_alias(name: &str) -> bool {
+    name.ends_with(['.', ' '])
+        || name.contains(':')
+        || name
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+}
+
+fn alias_problem(name: &str) -> Option<String> {
+    is_alias(name).then(|| {
+        "is spelled in a way a file system may read as another file (a trailing dot or space, ':' or '~1')".into()
+    })
+}
+
+/// The sentence that refuses `name` with the reason `file_name_problem` gives.
+pub fn unusable_name(name: &str, problem: &str) -> String {
+    format!("the name {name:?} cannot be used as a file name: it {problem}; pick another name")
 }
 
 /// The first name a move from `from` to `to` (both `res://` paths) introduces that
@@ -379,8 +419,9 @@ fn stays_inside(
 /// Resolves a `res://` path, a project-relative path, or an absolute path to a location
 /// inside `project`.
 ///
-/// Rejects `..` segments (a name merely containing two dots is fine) and anything that lands
-/// outside the project, including through symlinks, whether their target exists or not. A
+/// Rejects `..` segments (a name merely containing two dots is fine), any other scheme than
+/// `res://` (`user://` is another folder, `uid://` no path) and anything that lands outside the
+/// project, including through symlinks, whether their target exists or not. A
 /// network path outside the project is refused by its spelling, before anything at it is looked
 /// at; a local path spelled otherwise than the project (another case, a link to it) is compared
 /// by the folder on disk it names.
@@ -388,6 +429,17 @@ pub fn resolve_in_project(project: &Path, requested: &str) -> Result<PathBuf, St
     let trimmed = requested.trim();
     if trimmed.is_empty() {
         return Err("Path is empty".into());
+    }
+
+    // One letter before the colon is a Windows drive.
+    if let Some((scheme, _)) = trimmed.split_once("://")
+        && scheme != "res"
+        && scheme.len() > 1
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "Only res:// paths and paths inside the project are accepted, not {scheme}://: {requested}"
+        ));
     }
 
     let relative = trimmed.strip_prefix(RES_PREFIX).unwrap_or(trimmed);
@@ -447,6 +499,89 @@ pub fn resolve_in_project(project: &Path, requested: &str) -> Result<PathBuf, St
     stays_inside(&project_root, project, start, below)
         .map(|()| resolved)
         .map_err(|why| format!("{} ({why})", outside()))
+}
+
+/// Resolves `requested` like `resolve_in_project`, for a new file of the project: see
+/// `check_new_file`.
+pub fn resolve_new_file(project: &Path, requested: &str) -> Result<PathBuf, String> {
+    let file = resolve_in_project(project, requested)?;
+    check_new_file(project, &file)?;
+    Ok(file)
+}
+
+/// Refuses `file`, a path `resolve_in_project` returned, as the place of a new file of the
+/// project: a name Godot cannot store or a file system may read as another file, or Godot's own
+/// cache folder. A tool that wrote there would report a file nobody finds: `a.txt:b.tscn` is a
+/// hidden stream of `a.txt` on Windows. An entry that has such a name already may be used. The
+/// addon checks new files the same way (`new_file_problem` in `editor/file_ops.gd`).
+pub fn check_new_file(project: &Path, file: &Path) -> Result<(), String> {
+    check_written(project, file, |name| {
+        file_name_problem(name).or_else(|| alias_problem(name))
+    })
+}
+
+/// `check_new_file` for a file Godot does not load, such as an export or a recording: its name may
+/// be one Godot would not store, but not one a file system may read as another file, which could
+/// be a file of the project (`project.godot.`).
+pub fn check_output(dir: &Path, file: &Path) -> Result<(), String> {
+    check_written(dir, file, |name| {
+        device_problem(name).or_else(|| alias_problem(name))
+    })
+}
+
+fn check_written(
+    dir: &Path,
+    file: &Path,
+    problem_of: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let root = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let place = |folder: &Path| {
+        let real = folder.canonicalize().ok()?;
+        Some(real.strip_prefix(&root).ok()?.to_path_buf())
+    };
+    // Every name is checked as the caller wrote it, from the outermost folder that lies in `dir`
+    // on, however the path gets there (a link, a short name): what a path resolves to no longer
+    // shows that `project.godot.` was asked for.
+    let outer: Vec<&Path> = file.ancestors().skip(1).collect();
+    let Some(base) = outer
+        .into_iter()
+        .rev()
+        .find(|folder| place(folder).is_some())
+    else {
+        return Ok(());
+    };
+    let mut folder = base.to_path_buf();
+    for name in file.strip_prefix(base).unwrap_or(file) {
+        let in_cache = place(&folder).is_some_and(|inside| {
+            inside
+                .join(name)
+                .iter()
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case(".godot"))
+        });
+        if in_cache {
+            return Err(format!(
+                "{} is in the .godot folder, which Godot manages itself; pick another folder",
+                res_display(dir, file)
+            ));
+        }
+        let text = name.to_string_lossy();
+        if let Some(problem) = problem_of(&text)
+            && !holds_entry(&folder, name)
+        {
+            return Err(unusable_name(&text, &problem));
+        }
+        folder.push(name);
+    }
+    Ok(())
+}
+
+/// Whether `folder` lists an entry of exactly this name. Asking for the path itself would not
+/// tell: Windows finds `folder` under `folder.` and a stream of `a.txt` under `a.txt:b`.
+fn holds_entry(folder: &Path, name: &OsStr) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut entries| {
+        entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() == name))
+    })
 }
 
 #[cfg(test)]
@@ -516,6 +651,12 @@ mod tests {
             "a#b;c[d]'e=f",
             "..x",
             "a~1",
+            "console.gd",
+            "null.json",
+            "com.gd",
+            "com10.gd",
+            "auxiliary.tscn",
+            "my.con",
         ] {
             assert_eq!(file_name_problem(valid), None, "{valid:?}");
         }
@@ -525,6 +666,176 @@ mod tests {
         ] {
             assert!(file_name_problem(invalid).is_some(), "{invalid:?}");
         }
+        // Godot on Windows opens no file of these names, whatever the extension.
+        for device in [
+            "con",
+            "CON.txt",
+            "prn.gd",
+            "aux.tar.gz",
+            "Nul.json",
+            "com0",
+            "com7.gd",
+            "LPT9.txt",
+            "com¹.txt",
+            "con .txt",
+        ] {
+            let problem = file_name_problem(device);
+            assert!(
+                problem.as_deref().is_some_and(|why| why.contains("device")),
+                "{device:?}: {problem:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_file_needs_a_name_every_system_reads_as_written() {
+        let dir = project();
+        let root = dir.path();
+        std::fs::create_dir(root.join("odd%dir")).expect("folder with an odd name");
+        std::fs::write(root.join("old%name.gd"), "").expect("file with an odd name");
+        std::fs::write(root.join("levels~1"), "").expect("file named like a short name");
+        std::fs::create_dir(root.join(".godot")).expect("cache folder");
+        for fine in [
+            "res://a.tscn",
+            "res://new/deep/a.tscn",
+            "res://.maps/a.png",
+            "res://Σκηνές/my scene.tscn",
+            // What is there already keeps its name.
+            "res://odd%dir/a.tscn",
+            "res://old%name.gd",
+            "res://levels~1",
+        ] {
+            let file = resolve_new_file(root, fine);
+            assert_eq!(file, resolve_in_project(root, fine), "{fine}");
+            assert!(file.is_ok(), "{fine}: {file:?}");
+        }
+        for (refused, needle) in [
+            ("res://note.txt:a.tscn", "':'"),
+            ("res://a?.tscn", "'?'"),
+            ("res://odd%new/a.tscn", "'%'"),
+            ("res://a/ b.tscn", "space"),
+            ("res://con.tscn", "device"),
+            ("res://aux/a.tscn", "device"),
+            ("res://folder./a.tscn", "another file"),
+            ("res://GODOT~1/a.tscn", "another file"),
+            ("res://.godot/a.tscn", ".godot folder"),
+            ("res://.GODOT/a.tscn", ".godot folder"),
+            ("user://a.tscn", "user://"),
+        ] {
+            let problem = resolve_new_file(root, refused).expect_err(refused);
+            assert!(problem.contains(needle), "{refused}: {problem}");
+        }
+        let absolute = root.join(".godot").join("a.tscn").display().to_string();
+        let problem = resolve_new_file(root, &absolute).expect_err("an absolute spelling");
+        assert!(problem.contains(".godot folder"), "{problem}");
+    }
+
+    /// An export or a recording is no file Godot stores the name of, so only names a file system
+    /// reads as another file are refused.
+    #[test]
+    fn an_output_may_have_a_name_godot_would_not_store() {
+        let dir = project();
+        let root = dir.path();
+        for fine in ["build/100% game.zip", "build/game.x86_64", "a\"b.pck"] {
+            let checked = check_output(root, &root.join(fine));
+            assert_eq!(checked, Ok(()), "{fine}");
+        }
+        for refused in [
+            "note.txt:game.pck",
+            "project.godot.",
+            "PROJEC~1.GOD",
+            "build/nul.pck",
+            ".godot/game.pck",
+        ] {
+            assert!(
+                check_output(root, &root.join(refused)).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    /// Another spelling of a folder: a link, on Windows a junction, which needs no privilege.
+    fn link_to(folder: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(folder, link).expect("symlink");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([link, folder])
+                .output()
+                .expect("mklink");
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// Windows finds project.godot under `project.godot.`, so the names must be checked as the
+    /// caller wrote them, also when the path reaches the project through another spelling of it.
+    #[test]
+    fn names_are_checked_as_written_through_another_spelling_of_the_project() {
+        let dir = project();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".godot/imported")).expect("cache folder");
+        std::fs::create_dir(root.join("scenes")).expect("scenes");
+        std::fs::write(root.join("scenes/a.txt"), "").expect("a.txt");
+        let elsewhere = tempfile::tempdir().expect("links");
+        let to_project = elsewhere.path().join("project");
+        let to_scenes = elsewhere.path().join("scenes");
+        let to_cache = elsewhere.path().join("cache");
+        link_to(root, &to_project);
+        link_to(&root.join("scenes"), &to_scenes);
+        link_to(&root.join(".godot"), &to_cache);
+        // A link back to the project inside it hides no name before it.
+        link_to(root, &root.join("loop"));
+        for refused in [
+            to_project.join("project.godot."),
+            to_project.join("scenes/a.txt:b.tscn"),
+            to_project.join("scenes./b.tscn"),
+            to_project.join(".godot/b.tscn"),
+            to_project.join("loop/project.godot."),
+            to_scenes.join("a.txt."),
+            to_scenes.join("a.txt:b.tscn"),
+            to_cache.join("imported/b.tscn"),
+            root.join("loop/.godot/b.tscn"),
+            root.join("loop/scenes/a.txt."),
+        ] {
+            let spelled = refused.display().to_string();
+            let file = resolve_in_project(root, &spelled).expect(&spelled);
+            assert!(check_new_file(root, &file).is_err(), "{spelled}");
+            assert!(check_output(root, &file).is_err(), "{spelled}");
+        }
+        for fine in [
+            to_project.join("scenes/b.tscn"),
+            to_scenes.join("b.tscn"),
+            root.join("loop/scenes/b.tscn"),
+        ] {
+            let spelled = fine.display().to_string();
+            let file = resolve_in_project(root, &spelled).expect(&spelled);
+            assert_eq!(check_new_file(root, &file), Ok(()), "{spelled}");
+        }
+    }
+
+    #[test]
+    fn only_res_paths_and_paths_inside_the_project_are_read_as_paths() {
+        let dir = project();
+        for other in [
+            "user://a.gd",
+            "uid://b3x4k2",
+            "file:///tmp/a.gd",
+            "RES://a.gd",
+        ] {
+            let problem = resolve_in_project(dir.path(), other).expect_err(other);
+            let scheme = other.split_once("://").expect("scheme").0;
+            assert!(
+                problem.contains(&format!("{scheme}://")) && problem.contains("res://"),
+                "{other}: {problem}"
+            );
+        }
+        // One letter before the colon is a drive, not a scheme.
+        assert!(
+            !resolve_in_project(dir.path(), "C://elsewhere/a.gd")
+                .is_err_and(|problem| problem.contains("not C://"))
+        );
     }
 
     #[test]

@@ -4239,6 +4239,12 @@ async fn the_editor_refuses_the_destination_names_the_server_refuses() {
         ("res://a.gd", "res://b<.gd"),
         ("res://a.gd", "res://b>.gd"),
         ("res://a.gd", "res://b%20.gd"),
+        ("res://a.gd", "res://nul.gd"),
+        ("res://a.gd", "res://AUX/b.gd"),
+        ("res://a.gd", "res://com¹.gd"),
+        ("res://a.gd", "res://con .gd"),
+        ("res://a.gd", "res://console.gd"),
+        ("res://a.gd", "res://com10.gd"),
         ("res://a.gd", "res:// b.gd"),
         ("res://a.gd", "res://b.gd "),
         ("res://a.gd", "res://b#;[]'=.gd"),
@@ -4267,10 +4273,97 @@ async fn the_editor_refuses_the_destination_names_the_server_refuses() {
             assert!(
                 refused[0]["reason"]
                     .as_str()
-                    .is_some_and(|reason| reason.contains("cannot be used in a file name")),
+                    .is_some_and(|reason| reason.contains("cannot be used as a file name")),
                 "{from:?} -> {to:?}: {check}"
             );
         }
+    }
+}
+
+/// The editor creates no scene, resource or shader under a name Godot cannot store or a file system
+/// reads as another file, nor in Godot's cache folder: the rule the server applies to the files it
+/// writes itself (`check_new_file` in src/paths.rs).
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn the_editor_refuses_the_new_file_names_the_server_refuses() {
+    let editor = start_editor(false).await;
+    std::fs::write(editor.project.join("a.txt"), "keep").expect("a.txt");
+    std::fs::create_dir(editor.project.join("odd%dir")).expect("a folder with an odd name");
+    std::fs::create_dir(editor.project.join(" spaced")).expect("a folder with a leading space");
+    let cases = [
+        "res://plain",
+        "res://new/folder/my file",
+        "res://odd%dir/b",
+        "res:// spaced/b",
+        "res://.hidden/b",
+        "res://a.txt:b",
+        "res://a?b",
+        "res://odd%name",
+        "res://line\nbreak",
+        "res://new/ b",
+        "res://con",
+        "res://NUL.old",
+        "res://com7/b",
+        "res://folder./b",
+        "res://LEVELS~1/b",
+        "res://.godot/b",
+        "res://.GODOT/b",
+        "user://b",
+    ];
+    let creating = [
+        (
+            "create_scene",
+            "scene_path",
+            "tscn",
+            json!({"root_type": "Node"}),
+        ),
+        (
+            "create_resource",
+            "resource_path",
+            "tres",
+            json!({"class_name": "Curve"}),
+        ),
+        (
+            "create_shader",
+            "shader_path",
+            "gdshader",
+            json!({"code": "shader_type canvas_item;\n"}),
+        ),
+    ];
+    for (command, key, extension, extra) in creating {
+        for case in cases {
+            let path = format!("{case}.{extension}");
+            let server = godot_mcp::paths::resolve_new_file(&editor.project, &path);
+            let mut params = extra.clone();
+            params[key] = json!(path);
+            let answer = editor.bridge.send_command(command, params).await;
+            assert_eq!(
+                answer.is_ok(),
+                server.is_ok(),
+                "{command} {path:?}: editor {answer:?}, server {server:?}"
+            );
+            if let Ok(file) = server {
+                assert!(file.is_file(), "{command} {path:?}: {answer:?}");
+            }
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(editor.project.join("a.txt")).expect("a.txt"),
+        "keep"
+    );
+    // The reason names the part that cannot be used.
+    for (path, needle) in [
+        ("res://a.txt:b.tscn", "a.txt:b.tscn"),
+        ("res://sub/aux.tscn", "device"),
+        ("res://.godot/b.tscn", ".godot folder"),
+    ] {
+        expect_error(
+            editor
+                .bridge
+                .send_command("create_scene", json!({"scene_path": path}))
+                .await,
+            needle,
+        );
     }
 }
 

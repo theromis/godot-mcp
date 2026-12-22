@@ -13,7 +13,7 @@ use crate::cli_runner::{ClassKind, SettingType};
 use crate::error::McpError;
 use crate::godot::class_cache;
 use crate::godot::{UidCacheUpdate, record_uids};
-use crate::paths::{res_display, resolve_in_project};
+use crate::paths::{check_output, res_display, resolve_in_project, resolve_new_file};
 use crate::protocol::{Tool, ToolResult};
 use crate::validation::{MAX_EXACT_INTEGER, inexact_integer};
 use serde_json::{Value, json};
@@ -126,6 +126,11 @@ fn create_project(args: &Value) -> ToolResult {
     {
         return ToolResult::error("Invalid project_path or name", recovery);
     }
+    if let Some(existing) = directory.ancestors().find(|folder| folder.is_dir())
+        && let Err(problem) = check_output(existing, directory)
+    {
+        return ToolResult::error(format!("Invalid project_path: {problem}"), recovery);
+    }
     if let Err(error) = std::fs::create_dir_all(directory) {
         return ToolResult::error(
             format!("Cannot create project directory: {error}"),
@@ -218,7 +223,7 @@ async fn write_scene(tools: &ToolManager, args: &Value) -> ToolResult {
         },
         Err(error) => return class_check_failed(&error),
     };
-    let file = match resolve_in_project(&project, scene_path) {
+    let file = match resolve_new_file(&project, scene_path) {
         Ok(file) => file,
         Err(problem) => {
             return ToolResult::error(
@@ -393,7 +398,7 @@ async fn create_resource(tools: &ToolManager, args: &Value) -> ToolResult {
                 Ok(path) => path,
                 Err(result) => return result,
             };
-            let file = match resolve_in_project(&project, path) {
+            let file = match resolve_new_file(&project, path) {
                 Ok(file) => file,
                 Err(problem) => {
                     return ToolResult::error(

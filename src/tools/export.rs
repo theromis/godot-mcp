@@ -8,7 +8,7 @@
 
 use super::{ToolManager, str_arg};
 use crate::cli_runner::{CliRunner, ExportMode, HeadlessRun};
-use crate::paths::{res_display, resolve_in_project, same_directory};
+use crate::paths::{check_output, res_display, resolve_in_project, same_directory};
 use crate::protocol::{Tool, ToolResult};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -723,24 +723,25 @@ fn output_file(
             "output_path {requested:?} is a folder; name the file to write, such as build/game.pck"
         ));
     }
-    if relative
-        .components()
-        .next()
-        .is_some_and(|first| first.as_os_str() == ".godot")
+    check_output(project, &output).map_err(|problem| format!("output_path: {problem}"))?;
+    let extension_of = |path: &Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default()
+    };
+    let extension = extension_of(&output);
+    // A link is judged by the file it leads to as well.
+    let replaced = output.canonicalize().map(|file| extension_of(&file));
+    for extension in [Some(&extension), replaced.as_ref().ok()]
+        .into_iter()
+        .flatten()
     {
-        return Err(format!(
-            "output_path {requested:?} is inside .godot/, Godot's own cache"
-        ));
-    }
-    let extension = output
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if SOURCE_EXTENSIONS.contains(&extension.as_str()) {
-        return Err(format!(
-            "output_path {requested:?} would replace a project file (.{extension})"
-        ));
+        if SOURCE_EXTENSIONS.contains(&extension.as_str()) {
+            return Err(format!(
+                "output_path {requested:?} would replace a project file (.{extension})"
+            ));
+        }
     }
     if mode == ExportMode::Pack && extension != "pck" && extension != "zip" {
         return Err(format!(
@@ -1174,6 +1175,18 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_output_that_links_to_a_project_file_is_refused() {
+        let project = tempfile::tempdir().expect("project");
+        std::fs::write(project.path().join("project.godot"), "").expect("project.godot");
+        std::os::unix::fs::symlink("project.godot", project.path().join("game.x86_64"))
+            .expect("symlink");
+        let refused = output_file(project.path(), "game.x86_64", ExportMode::Release, "Linux")
+            .expect_err("a link to project.godot");
+        assert!(refused.contains("project file"), "{refused}");
+    }
+
     #[test]
     fn the_output_stays_inside_the_project_and_off_its_files() {
         let project = tempfile::tempdir().expect("project");
@@ -1204,6 +1217,11 @@ mod tests {
             ("/elsewhere/game.pck", ExportMode::Pack),
             ("build/game.exe", ExportMode::Pack),
             ("project.godot", ExportMode::Release),
+            // Windows reads these as project.godot, or as a hidden stream of it.
+            ("project.godot.", ExportMode::Release),
+            ("PROJEC~1.GOD", ExportMode::Release),
+            ("project.godot:game.pck", ExportMode::Pack),
+            ("build/nul.pck", ExportMode::Pack),
             ("scenes/main.tscn", ExportMode::Debug),
             (".godot/game.pck", ExportMode::Pack),
             ("res://", ExportMode::Release),
