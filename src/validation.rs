@@ -1,5 +1,6 @@
-//! Minimal JSON-Schema checks for tool arguments: unknown keys (`additionalProperties: false`),
-//! required keys, primitive types, enums and the numeric `minimum` / `maximum` of a parameter.
+//! Minimal JSON-Schema checks for tool arguments, nested objects and arrays included: unknown
+//! keys (`additionalProperties: false`), required keys, primitive types, enums and the numeric
+//! `minimum` / `maximum` of a parameter.
 //!
 //! Catching wrong types here gives the caller an immediate, specific error instead of a
 //! script error inside the editor that would only surface as a timeout.
@@ -88,14 +89,24 @@ pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<(), Strin
         }
     };
 
-    if let Some(problem) = unknown_parameters(schema, arguments) {
+    check_object("", arguments, schema)
+}
+
+/// Checks the keys of one object and their values. `at` is its place in the arguments, such as
+/// `steps[0]`; empty for the arguments themselves.
+fn check_object(at: &str, object: &Map<String, Value>, schema: &Value) -> Result<(), String> {
+    if let Some(problem) = unknown_keys(at, object, schema) {
         return Err(problem);
     }
 
     if let Some(required) = schema.get("required").and_then(Value::as_array) {
         for name in required.iter().filter_map(Value::as_str) {
-            if arguments.get(name).is_none_or(Value::is_null) {
-                return Err(format!("Missing required parameter: {name}"));
+            if object.get(name).is_none_or(Value::is_null) {
+                return Err(if at.is_empty() {
+                    format!("Missing required parameter: {name}")
+                } else {
+                    format!("Missing required key '{name}' in {at}")
+                });
             }
         }
     }
@@ -103,27 +114,31 @@ pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<(), Strin
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return Ok(());
     };
-    for (name, value) in arguments {
+    for (name, value) in object {
         if value.is_null() {
             continue;
         }
         let Some(property) = properties.get(name) else {
             continue;
         };
-        check_value(name, value, property)?;
+        if at.is_empty() {
+            check_value(name, value, property)?;
+        } else {
+            check_value(&format!("{at}.{name}"), value, property)?;
+        }
     }
     Ok(())
 }
 
 /// A key the schema does not declare would otherwise be dropped without a word, and the tool
 /// would report success for a call that did not do what was asked. A null value is absent.
-fn unknown_parameters(schema: &Value, arguments: &Map<String, Value>) -> Option<String> {
+fn unknown_keys(at: &str, object: &Map<String, Value>, schema: &Value) -> Option<String> {
     if schema.get("additionalProperties") != Some(&Value::Bool(false)) {
         return None;
     }
     let properties = schema.get("properties").and_then(Value::as_object);
     let declared = |name: &str| properties.is_some_and(|properties| properties.contains_key(name));
-    let unknown: Vec<&str> = arguments
+    let unknown: Vec<&str> = object
         .iter()
         .filter(|(name, value)| !value.is_null() && !declared(name))
         .map(|(name, _)| name.as_str())
@@ -141,46 +156,40 @@ fn unknown_parameters(schema: &Value, arguments: &Map<String, Value>) -> Option<
     let accepted: Vec<&str> = properties
         .map(|properties| properties.keys().map(String::as_str).collect())
         .unwrap_or_default();
-    let noun = if unknown.len() == 1 {
-        "Unknown parameter"
-    } else {
-        "Unknown parameters"
-    };
-    Some(if accepted.is_empty() {
-        format!("{noun} {}: this tool takes no parameters", quoted(unknown))
+    let plural = if unknown.len() == 1 { "" } else { "s" };
+    let unknown = quoted(unknown);
+    Some(if !at.is_empty() {
+        format!(
+            "Unknown key{plural} {unknown} in {at}; accepted keys: {}",
+            quoted(accepted)
+        )
+    } else if accepted.is_empty() {
+        format!("Unknown parameter{plural} {unknown}: this tool takes no parameters")
     } else {
         format!(
-            "{noun} {}; accepted parameters: {}",
-            quoted(unknown),
+            "Unknown parameter{plural} {unknown}; accepted parameters: {}",
             quoted(accepted)
         )
     })
 }
 
 fn check_value(name: &str, value: &Value, property: &Value) -> Result<(), String> {
-    if let Some(expected) = property.get("type").and_then(Value::as_str) {
-        if !matches_type(value, expected) {
-            return Err(format!(
-                "Parameter '{name}' must be {} {expected}, got {}",
-                article(expected),
-                type_name(value)
-            ));
-        }
-        if expected == "array"
-            && let (Some(items), Some(item_type)) = (
-                value.as_array(),
-                property
-                    .get("items")
-                    .and_then(|items| items.get("type"))
-                    .and_then(Value::as_str),
-            )
-            && let Some(bad) = items.iter().find(|item| !matches_type(item, item_type))
-        {
-            return Err(format!(
-                "Every item of '{name}' must be {} {item_type}, got {}",
-                article(item_type),
-                type_name(bad)
-            ));
+    if let Some(expected) = property.get("type").and_then(Value::as_str)
+        && !matches_type(value, expected)
+    {
+        return Err(format!(
+            "Parameter '{name}' must be {} {expected}, got {}",
+            article(expected),
+            type_name(value)
+        ));
+    }
+
+    if let Some(object) = value.as_object() {
+        check_object(name, object, property)?;
+    }
+    if let (Some(items), Some(schema)) = (value.as_array(), property.get("items")) {
+        for (index, item) in items.iter().enumerate() {
+            check_value(&format!("{name}[{index}]"), item, schema)?;
         }
     }
 
@@ -414,6 +423,81 @@ mod tests {
             validate_arguments(&closed(schema()), &json!({"path": "x", "extra": null})),
             Ok(())
         );
+    }
+
+    fn nested() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "spot": {
+                    "type": "object",
+                    "properties": {"x": {"type": "integer"}, "side": {"type": "string", "enum": ["l", "r"]}},
+                    "required": ["x"],
+                    "additionalProperties": false
+                },
+                "steps": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "frames": {"type": "integer", "minimum": 1},
+                        "names": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "additionalProperties": false
+                }},
+                "free": {"type": "object"}
+            },
+            "additionalProperties": false
+        })
+    }
+
+    #[test]
+    fn an_unknown_key_inside_an_object_or_a_list_is_refused_with_its_place() {
+        let refused = |args: Value| validate_arguments(&nested(), &args).expect_err("unknown key");
+        let spot = refused(json!({"spot": {"x": 1, "sde": "l"}}));
+        assert!(
+            spot.contains("Unknown key 'sde' in spot")
+                && spot.contains("accepted keys: 'side', 'x'"),
+            "{spot}"
+        );
+        let step = refused(json!({"steps": [{"frames": 1}, {"frames": 2, "frame": 3, "nam": []}]}));
+        assert!(
+            step.contains("Unknown keys 'frame', 'nam' in steps[1]"),
+            "{step}"
+        );
+        // A null value is absent, and a map without declared keys takes any.
+        for fine in [
+            json!({"spot": {"x": 1, "sde": null}}),
+            json!({"free": {"anything": {"goes": 1}}}),
+        ] {
+            assert_eq!(validate_arguments(&nested(), &fine), Ok(()), "{fine}");
+        }
+    }
+
+    #[test]
+    fn a_nested_value_is_checked_like_a_parameter() {
+        let refused = |args: Value| validate_arguments(&nested(), &args).expect_err("refused");
+        for (args, wanted) in [
+            (json!({"spot": {}}), "Missing required key 'x' in spot"),
+            (json!({"spot": {"x": "1"}}), "'spot.x' must be an integer"),
+            (
+                json!({"spot": {"x": 1, "side": "up"}}),
+                "'spot.side' must be one of",
+            ),
+            (
+                json!({"steps": [{"frames": 0}]}),
+                "'steps[0].frames' must be at least 1",
+            ),
+            (
+                json!({"steps": [{"names": ["a", 5]}]}),
+                "'steps[0].names[1]' must be a string",
+            ),
+            (
+                json!({"steps": [null]}),
+                "'steps[0]' must be an object, got null",
+            ),
+        ] {
+            let message = refused(args);
+            assert!(message.contains(wanted), "{message}");
+        }
     }
 
     #[test]

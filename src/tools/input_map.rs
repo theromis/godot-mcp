@@ -36,7 +36,18 @@ pub fn catalog() -> Vec<Tool> {
         "type": "object",
         "description": "One input event, as add_events describes.",
         "properties": {
-            "type": {"type": "string", "enum": ["key", "mouse_button", "joypad_button", "joypad_motion"]}
+            "type": {"type": "string", "enum": ["key", "mouse_button", "joypad_button", "joypad_motion"]},
+            "key": {"type": "string"},
+            "physical": {"type": "boolean"},
+            "shift": {"type": "boolean"},
+            "ctrl": {"type": "boolean"},
+            "alt": {"type": "boolean"},
+            "meta": {"type": "boolean"},
+            "button": {"type": ["string", "integer"]},
+            "device": {"type": "integer"},
+            "axis": {"type": "integer"},
+            "axis_value": {"type": "number"},
+            "text": {"type": "string", "description": "Ignored; godot_get_input_map lists it."}
         },
         "required": ["type"]
     });

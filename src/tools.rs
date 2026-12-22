@@ -1078,12 +1078,8 @@ fn registry() -> &'static Registry {
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolDraft {
-    // Closed, so a misspelled or invented key is refused instead of silently ignored.
-    let mut input_schema = json!({
-        "type": "object",
-        "properties": properties,
-        "additionalProperties": false
-    });
+    let mut input_schema = json!({ "type": "object", "properties": properties });
+    close_objects(&mut input_schema);
     if !required.is_empty() {
         input_schema["required"] = json!(required);
     }
@@ -1095,6 +1091,21 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
             annotations: None,
         },
         open_world: false,
+    }
+}
+
+/// Closes every object in `schema` that names its keys, so that a misspelled or invented key is
+/// refused instead of silently ignored. An object without named keys is a free map.
+fn close_objects(schema: &mut Value) {
+    let Some(schema) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(items) = schema.get_mut("items") {
+        close_objects(items);
+    }
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.values_mut().for_each(close_objects);
+        schema.insert("additionalProperties".into(), json!(false));
     }
 }
 

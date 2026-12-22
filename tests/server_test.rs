@@ -1,6 +1,6 @@
 use godot_mcp::protocol::{JsonRpcResponse, ToolResult};
 use godot_mcp::tools::ToolManager;
-use godot_mcp::validation::whole_floats_to_integers;
+use godot_mcp::validation::{validate_arguments, whole_floats_to_integers};
 use serde_json::{Value, json};
 
 #[test]
@@ -111,6 +111,106 @@ fn every_schema_is_closed_to_undeclared_keys() {
             "{} accepts undeclared keys",
             tool.name
         );
+    }
+}
+
+/// A value `schema` accepts, with the required keys only.
+fn sample(schema: &Value) -> Value {
+    if let Some(first) = schema["enum"].get(0) {
+        return first.clone();
+    }
+    match schema["type"].as_str() {
+        Some("object") => schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|name| (name.to_string(), sample(&schema["properties"][name])))
+            .collect(),
+        Some("array") => {
+            let count = schema["minItems"].as_u64().unwrap_or(1);
+            (0..count).map(|_| sample(&schema["items"])).collect()
+        }
+        Some("integer" | "number") => schema.get("minimum").cloned().unwrap_or(json!(1)),
+        Some("boolean") => json!(true),
+        _ => json!("x"),
+    }
+}
+
+/// Every object with declared keys inside `schema`: its place, and a value of `schema` that is
+/// fine but for one key nobody declares in that object.
+fn misspelled(schema: &Value) -> Vec<(String, Value)> {
+    let mut found = Vec::new();
+    for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+        let inner = match property.get("items") {
+            Some(items) => objects_in(items)
+                .into_iter()
+                .map(|(place, value)| (format!("{name}[0]{place}"), json!([value])))
+                .collect(),
+            None => objects_in(property)
+                .into_iter()
+                .map(|(place, value)| (format!("{name}{place}"), value))
+                .collect::<Vec<_>>(),
+        };
+        for (place, value) in inner {
+            let mut whole = sample(schema);
+            whole[name] = value;
+            found.push((place, whole));
+        }
+    }
+    found
+}
+
+fn objects_in(schema: &Value) -> Vec<(String, Value)> {
+    if schema["properties"].as_object().is_none() {
+        return Vec::new();
+    }
+    let mut own = sample(schema);
+    own["no_such_key"] = json!(1);
+    let mut found = vec![(String::new(), own)];
+    found.extend(
+        misspelled(schema)
+            .into_iter()
+            .map(|(place, value)| (format!(".{place}"), value)),
+    );
+    found
+}
+
+/// A misspelled key inside an object, such as an input event or a scenario step, is refused as
+/// one at the top is: dropped without a word, it would leave an agent believing in an input or a
+/// check that never ran.
+#[test]
+fn every_nested_object_refuses_an_undeclared_key() {
+    let mut places = Vec::new();
+    for tool in ToolManager::list_tools() {
+        for (place, arguments) in misspelled(&tool.input_schema) {
+            let refused = validate_arguments(&tool.input_schema, &arguments)
+                .expect_err(&format!("{} {place}: {arguments}", tool.name));
+            assert!(
+                refused.contains(&format!("Unknown key 'no_such_key' in {place};")),
+                "{} {place}: {refused}",
+                tool.name
+            );
+            places.push(format!("{} {place}", tool.name));
+        }
+    }
+    for known in [
+        "godot_run_project movie",
+        "godot_edit_input_action add_events[0]",
+        "godot_edit_input_action remove_events[0]",
+        "godot_move_file moves[0]",
+        "godot_game_input steps[0]",
+        "godot_game_physics until",
+        "godot_game_scenario nodes[0]",
+        "godot_game_scenario steps[0]",
+        "godot_game_scenario steps[0].actions[0]",
+        "godot_game_scenario steps[0].pointers[0]",
+        "godot_game_probe grid",
+        "godot_game_probe rays[0]",
+        "godot_game_screenshot roi",
+        "godot_review_assets environment.light",
+    ] {
+        assert!(places.iter().any(|place| place == known), "{known}");
     }
 }
 

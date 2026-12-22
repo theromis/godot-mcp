@@ -5776,6 +5776,69 @@ async fn input_action_edits_are_checked_first_and_never_write_project_godot() {
     assert!(tools.iter().any(|tool| tool.name == "godot_get_input_map"));
 }
 
+/// A key misspelled inside an event or a step used to be dropped: the call reported success for
+/// an input nobody asked for, or for a check that never ran.
+#[tokio::test]
+async fn a_misspelled_key_inside_an_event_or_step_is_refused() {
+    for (tool, args, key, place) in [
+        (
+            "godot_edit_input_action",
+            json!({"action": "save", "create": true,
+                   "add_events": [{"type": "key", "key": "S", "control": true}]}),
+            "control",
+            "add_events[0]",
+        ),
+        (
+            "godot_game_scenario",
+            json!({"steps": [{"frames": 1}, {"frames": 5, "action": "jump"}]}),
+            "action",
+            "steps[1]",
+        ),
+        (
+            "godot_game_input",
+            json!({"steps": [{"type": "action", "action": "jump", "strenght": 0.5}]}),
+            "strenght",
+            "steps[0]",
+        ),
+        (
+            "godot_game_physics",
+            json!({"until": {"node": "Player", "propery": "hp"}}),
+            "propery",
+            "until",
+        ),
+        (
+            "godot_run_project",
+            json!({"movie": {"path": "res://clip.avi", "quality": 0.9}}),
+            "quality",
+            "movie",
+        ),
+    ] {
+        let refused = call(tool, args.clone()).await;
+        let shown = text(&refused);
+        assert!(refused.is_error, "{tool} {args}: {shown}");
+        assert!(
+            shown.contains(&format!("Unknown key '{key}' in {place}")),
+            "{tool} {args}: {shown}"
+        );
+    }
+
+    // An event as godot_get_input_map lists it can be given back.
+    let listed = json!({"type": "key", "key": "S", "physical": true, "shift": false, "ctrl": true,
+                        "alt": false, "meta": false, "text": "Ctrl+S (Physical)"});
+    let pad = json!({"type": "joypad_motion", "axis": 1, "axis_value": -1, "device": -1,
+                     "text": "Joypad Motion on Axis 1"});
+    let passed = call(
+        "godot_edit_input_action",
+        json!({"action": "save", "remove_events": [listed, pad]}),
+    )
+    .await;
+    assert!(
+        text(&passed).contains("godot_launch_editor"),
+        "only the editor is missing: {}",
+        text(&passed)
+    );
+}
+
 /// Without an editor, godot_delete_file deletes on disk: a script with its .uid, an imported
 /// image with its .import and imported data. A file a scene still names is refused (nothing is
 /// deleted while anything is refused) unless force is set, and protected paths never go.
@@ -10367,7 +10430,7 @@ async fn a_movie_request_that_cannot_be_recorded_is_refused_before_godot_starts(
         ),
         (
             json!({"mode": "process", "movie": {}}),
-            "movie.path is required",
+            "Missing required key 'path' in movie",
         ),
         (
             json!({"mode": "process", "movie": "res://clip.avi"}),
@@ -10387,7 +10450,7 @@ async fn a_movie_request_that_cannot_be_recorded_is_refused_before_godot_starts(
         ),
         (
             json!({"mode": "process", "movie": {"path": "res://clip.avi", "quality": 1}}),
-            "no field 'quality'",
+            "Unknown key 'quality' in movie",
         ),
     ];
     for (args, needle) in cases {

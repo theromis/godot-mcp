@@ -401,20 +401,6 @@ fn movie_of(request: &Value, project: &Path, allowed: Option<&Path>) -> Result<M
     let Some(fields) = request.as_object() else {
         return Err(ToolResult::error("movie must be an object", &[example]));
     };
-    if let Some(unknown) = fields
-        .keys()
-        .find(|key| !["path", "fps", "quit_after_frames", "overwrite"].contains(&key.as_str()))
-    {
-        return Err(ToolResult::error(
-            format!(
-                "movie has no field '{unknown}'; it takes path, fps, quit_after_frames and overwrite"
-            ),
-            &[
-                example,
-                "Set Movie Maker's quality, audio mix rate and vsync with godot_set_project_setting (editor/movie_writer/*)",
-            ],
-        ));
-    }
     let Some(requested) = fields.get("path").and_then(Value::as_str).map(str::trim) else {
         return Err(ToolResult::error(
             "movie.path is required: the .avi file, or the .png that names an image sequence",
