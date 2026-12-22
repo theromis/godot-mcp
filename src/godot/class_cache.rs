@@ -147,6 +147,27 @@ pub fn register(project: &Path, res_path: &str, text: &str) -> Registration {
     }
 }
 
+/// The `res://` path of the script that has the global class name `class`, when that is another
+/// one than the file `own`: a script the cache lists for it that is still there (only the cache
+/// knows the classes of other languages), else a `.gd` file whose header declares it.
+pub fn holder(project: &Path, class: &str, own: &Path) -> Option<String> {
+    // A path spelled in another case can name the same file.
+    let real = |file: &Path| file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let own = real(own);
+    let listed = listed(project).remove(class).filter(|path| {
+        project_file(project, path).is_some_and(|file| file.is_file() && real(&file) != own)
+    });
+    listed.or_else(|| {
+        scan_scripts(project, |file, text| {
+            (header_class(text).as_deref() == Some(class) && real(file) != own)
+                .then(|| res_path(project, file))
+                .flatten()
+        })
+        .into_iter()
+        .min()
+    })
+}
+
 /// A class some script in the project declares that the cache does not list for that script.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unregistered {
@@ -986,7 +1007,7 @@ pub fn script_file(project: &Path, res_path: &str) -> Option<PathBuf> {
     project_file(project, res_path)
 }
 
-/// Every class the cache lists, by class name: used by tests and diagnostics.
+/// Every class the cache lists, by class name.
 pub fn listed(project: &Path) -> BTreeMap<String, String> {
     let Ok(text) = std::fs::read_to_string(project.join(CACHE_FILE)) else {
         return BTreeMap::new();

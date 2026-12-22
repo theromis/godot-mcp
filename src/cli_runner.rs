@@ -196,26 +196,31 @@ pub enum ClassKind {
     Scene,
     /// A `Resource` class that can be instantiated: a valid resource class.
     Resource,
-    /// Anything else, including a name the engine does not know.
+    /// Any other class the engine has: a script can extend it, no scene or resource is made of it.
     Other,
+    /// The engine has no class of that name. An extension of a project may still add it: the
+    /// engine is asked outside every project.
+    Unknown,
 }
 
-/// The script the class check runs: it lists every built-in class the engine can create that is
-/// a `Node` (a scene root) or a `Resource`. Fixed text with no input: the names are looked up in
-/// its answer, so no name reaches the engine at all.
+/// The script the class check runs: it lists every built-in class by what the engine can create
+/// under its name, a `Node` (a scene root), a `Resource`, or neither. Fixed text with no input:
+/// the names are looked up in its answer, so no name reaches the engine at all.
 const CLASS_LIST_SCRIPT: &str = "extends SceneTree
 
 func _init() -> void:
 \tvar scene: PackedStringArray = PackedStringArray()
 \tvar resource: PackedStringArray = PackedStringArray()
+\tvar other: PackedStringArray = PackedStringArray()
 \tfor name: String in ClassDB.get_class_list():
-\t\tif not ClassDB.can_instantiate(name):
-\t\t\tcontinue
-\t\tif ClassDB.is_parent_class(name, \"Node\"):
+\t\tvar made: bool = ClassDB.can_instantiate(name)
+\t\tif made and ClassDB.is_parent_class(name, \"Node\"):
 \t\t\tscene.append(name)
-\t\telif ClassDB.is_parent_class(name, \"Resource\"):
+\t\telif made and ClassDB.is_parent_class(name, \"Resource\"):
 \t\t\tresource.append(name)
-\tprint(\"GODOT_MCP_CLASSES=\", JSON.stringify({\"scene\": scene, \"resource\": resource}))
+\t\telse:
+\t\t\tother.append(name)
+\tprint(\"GODOT_MCP_CLASSES=\", JSON.stringify({\"scene\": scene, \"resource\": resource, \"other\": other}))
 \tquit()
 ";
 
@@ -272,11 +277,12 @@ struct EngineFacts {
     version: Option<(BinaryStamp, String)>,
 }
 
-/// The built-in classes the engine can create, by kind.
+/// The built-in classes of the engine, by kind.
 #[derive(Debug, Default, serde::Deserialize)]
 struct ClassTable {
     scene: std::collections::HashSet<String>,
     resource: std::collections::HashSet<String>,
+    other: std::collections::HashSet<String>,
 }
 
 impl ClassTable {
@@ -285,8 +291,10 @@ impl ClassTable {
             ClassKind::Scene
         } else if self.resource.contains(class) {
             ClassKind::Resource
-        } else {
+        } else if self.other.contains(class) {
             ClassKind::Other
+        } else {
+            ClassKind::Unknown
         }
     }
 }
@@ -908,7 +916,7 @@ impl CliRunner {
         }
     }
 
-    /// Asks the engine whether `class` is a built-in class it can create, and of which kind.
+    /// Asks the engine whether `class` is a built-in class, and what it can create under it.
     ///
     /// The engine lists all its classes in one bounded call of the Godot executable in a
     /// throw-away project of its own: the fixed script and an empty `project.godot` are written to

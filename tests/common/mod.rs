@@ -221,11 +221,11 @@ pub fn slowly_printing_godot(dir: &Path) -> PathBuf {
 
 /// A stand-in for the Godot executable that answers the class check of the authoring fallbacks:
 /// asked for the class list (its script, `class_list.gd`, is the last argument) it lists a few
-/// Node classes as scene roots and a few Resource classes as resources, and adds a line to
-/// `class_lists.txt` next to itself. Asked for `--version` it prints a version and adds a line to
-/// `versions.txt`. It answers the project setting type check as for a setting the engine does not
-/// define, and the resource load check (a `res://` path last) as a file that loaded as the class
-/// its header names.
+/// Node classes as scene roots, a few Resource classes as resources and a few other classes, and
+/// adds a line to `class_lists.txt` next to itself. Asked for `--version` it prints a version and
+/// adds a line to `versions.txt`. It answers the project setting type check as for a setting the
+/// engine does not define, and the resource load check (a `res://` path last) as a file that
+/// loaded as the class its header names.
 pub fn classifying_godot(dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -254,7 +254,7 @@ echo 4.8.beta1.stand-in
 exit /b 0
 :classes
 >>\"%~dp0class_lists.txt\" echo c
-echo GODOT_MCP_CLASSES={\"scene\":[\"Node\",\"Node2D\",\"Node3D\",\"Control\"],\"resource\":[\"Resource\",\"Curve\",\"Gradient\"]}
+echo GODOT_MCP_CLASSES={\"scene\":[\"Node\",\"Node2D\",\"Node3D\",\"Control\"],\"resource\":[\"Resource\",\"Curve\",\"Gradient\"],\"other\":[\"Object\",\"RefCounted\",\"CanvasItem\"]}
 exit /b 0
 :load
 set FILE=%PROJ%\\%LAST:~6%
@@ -284,7 +284,7 @@ done
 case \"$last\" in
   --version) echo v >> \"$here/versions.txt\"; echo 4.8.beta1.stand-in; exit 0 ;;
   *class_list.gd) echo c >> \"$here/class_lists.txt\"
-    echo 'GODOT_MCP_CLASSES={\"scene\":[\"Node\",\"Node2D\",\"Node3D\",\"Control\"],\"resource\":[\"Resource\",\"Curve\",\"Gradient\"]}'
+    echo 'GODOT_MCP_CLASSES={\"scene\":[\"Node\",\"Node2D\",\"Node3D\",\"Control\"],\"resource\":[\"Resource\",\"Curve\",\"Gradient\"],\"other\":[\"Object\",\"RefCounted\",\"CanvasItem\"]}'
     exit 0 ;;
 esac
 echo 'GODOT_MCP_SETTING={}'

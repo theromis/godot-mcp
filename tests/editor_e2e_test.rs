@@ -3297,6 +3297,73 @@ async fn a_new_script_in_the_named_editor_project_is_picked_up_by_the_editor() {
     }
 }
 
+/// The names of a new script are checked with the real engine before the file is written, so an
+/// existing script never loses its class to it.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_new_script_cannot_take_a_name_that_is_in_use() {
+    use godot_mcp::cli_runner::CliRunner;
+    use godot_mcp::tools::ToolManager;
+    use std::sync::Arc;
+
+    let player = "extends Node\nclass_name SimPlayer\n\nfunc _ready() -> void:\n\tpass\n";
+    let editor = start_editor_with(None, "", &[("player.gd", player)], "").await;
+    let (godot, _) = godot_binaries();
+    let tools = Arc::new(
+        ToolManager::new(BridgeClient::new(editor.port), CliRunner::new(godot))
+            .with_working_dir(editor.project.clone()),
+    );
+    let call = |name: &'static str, args: Value| {
+        let tools = Arc::clone(&tools);
+        async move { tools.call_tool(name, args).await }
+    };
+    for (names, problem) in [
+        (
+            json!({"class_name": "SimPlayer"}),
+            "taken by res://player.gd",
+        ),
+        (
+            json!({"class_name": "Sprite2D"}),
+            "is a class of the engine",
+        ),
+        (
+            json!({"extends_class": "Node9D"}),
+            "no class Node9D to extend",
+        ),
+        (
+            json!({"content": "extends Node\nclass_name CanvasItem\n"}),
+            "is a class of the engine",
+        ),
+    ] {
+        let mut args = names.clone();
+        args["script_path"] = json!("res://taker.gd");
+        let refused = call("godot_create_script", args).await;
+        let shown = tool_text(&refused);
+        assert!(refused.is_error, "{names}: {shown}");
+        assert!(shown.contains(problem), "{names}: {shown}");
+        assert!(!editor.project.join("taker.gd").exists(), "{names}");
+    }
+
+    // Classes of the editor, abstract classes and the project's own classes can be extended.
+    for base in ["EditorPlugin", "CollisionObject2D", "SimPlayer"] {
+        let made = call(
+            "godot_create_script",
+            json!({"script_path": format!("res://on_{}.gd", base.to_lowercase()),
+                   "extends_class": base}),
+        )
+        .await;
+        let shown = tool_text(&made);
+        assert!(!made.is_error, "{base}: {shown}");
+        assert!(shown.contains(&format!("extending '{base}'")), "{shown}");
+    }
+    let still_valid = call(
+        "godot_validate_script",
+        json!({"script_path": "res://player.gd"}),
+    )
+    .await;
+    assert!(!still_valid.is_error, "{}", tool_text(&still_valid));
+}
+
 /// Creates `StreamLane` (class_name) through the editor and then a script that uses it as a
 /// type, and validates that script with a server whose language server port is `lsp_port`.
 async fn validate_a_script_using_a_class_created_just_before(

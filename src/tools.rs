@@ -1,5 +1,5 @@
 use crate::bridge::BridgeClient;
-use crate::cli_runner::CliRunner;
+use crate::cli_runner::{ClassKind, CliRunner};
 use crate::config::FeedbackMode;
 use crate::error::McpError;
 use crate::godot::GameHub;
@@ -11,7 +11,7 @@ use crate::validation::{MAX_EXACT_INTEGER, inexact_integer, validate_arguments};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -355,12 +355,20 @@ impl ToolManager {
     }
 
     async fn handle_create_script(&self, args: Value) -> ToolResult {
-        let Some(file_path) = str_arg(&args, "script_path").or_else(|| str_arg(&args, "file_path"))
-        else {
-            return ToolResult::error(
-                "Missing required parameter: script_path (or its older name file_path)",
-                &["Pass script_path: a res:// path ending in .gd"],
-            );
+        let file_path = match (str_arg(&args, "script_path"), str_arg(&args, "file_path")) {
+            (Some(path), None) | (None, Some(path)) => path,
+            (Some(_), Some(_)) => {
+                return ToolResult::error(
+                    "Pass script_path or its older name file_path, not both: only one file is written",
+                    &["Drop file_path"],
+                );
+            }
+            (None, None) => {
+                return ToolResult::error(
+                    "Missing required parameter: script_path (or its older name file_path)",
+                    &["Pass script_path: a res:// path ending in .gd"],
+                );
+            }
         };
         if !file_path.ends_with(".gd") {
             return ToolResult::error(
@@ -419,6 +427,22 @@ impl ToolManager {
                 );
             }
         };
+
+        let declared = match given {
+            Some(text) => crate::godot::class_cache::header_class(text),
+            None => class_name.map(str::to_string),
+        };
+        if let Err(refused) = self
+            .check_new_names(
+                &project.dir,
+                &target,
+                declared.as_deref(),
+                str_arg(&args, "extends_class"),
+            )
+            .await
+        {
+            return refused;
+        }
 
         let res_path = target
             .strip_prefix(&project.dir)
@@ -533,17 +557,16 @@ impl ToolManager {
         }
 
         let shown = res_path.unwrap_or_else(|| target.display().to_string());
-        if given.is_none() {
-            return ToolResult::text(format!(
-                "Created GDScript file {shown} extending '{extends_class}'.{reload_note}"
-            ));
-        }
-        // Given text can be broken, and a success here would send the caller on to run it.
+        let created = match given {
+            Some(_) => format!("Created GDScript file {shown} from the given content"),
+            None => format!("Created GDScript file {shown} extending '{extends_class}'"),
+        };
+        // A script can be broken, and a success here would send the caller on to run it.
         let check = json!({ "script_path": shown, "project_path": project.dir });
         match self.check_script(&check).await {
             ScriptCheck::Checked(report) if report.is_error => ToolResult::error(
                 format!(
-                    "Created GDScript file {shown} from the given content, but it does not validate:\n{}{reload_note}",
+                    "{created}, but it does not validate:\n{}{reload_note}",
                     message_of(&report)
                 ),
                 &[
@@ -551,15 +574,65 @@ impl ToolManager {
                     "Or call godot_create_script again with overwrite: true and corrected content",
                 ],
             ),
-            ScriptCheck::Checked(report) => ToolResult::text(format!(
-                "Created GDScript file {shown} from the given content.\n{}{reload_note}",
-                message_of(&report)
-            )),
+            ScriptCheck::Checked(report) => {
+                ToolResult::text(format!("{created}.\n{}{reload_note}", message_of(&report)))
+            }
             ScriptCheck::NoEngine(report) => ToolResult::text(format!(
-                "Created GDScript file {shown} from the given content. It was not validated: {}\nRun godot_validate_script once GODOT_PATH points to a working Godot.{reload_note}",
+                "{created}. It was not validated: {}\nRun godot_validate_script once GODOT_PATH points to a working Godot.{reload_note}",
                 message_of(&report)
             )),
         }
+    }
+
+    /// Refuses a script that would take the class name of another script or of the engine, or
+    /// that extends a class nobody has, before it is written: Godot refuses two scripts with one
+    /// name, and the one it refuses can be the script that had it. What the engine cannot be
+    /// asked is left to the check after writing.
+    async fn check_new_names(
+        &self,
+        project: &Path,
+        target: &Path,
+        class_name: Option<&str>,
+        extends_class: Option<&str>,
+    ) -> Result<(), ToolResult> {
+        let shown = res_display(project, target);
+        if let Some(name) = class_name {
+            if let Some(other) = script_with_class(project, target, name).await {
+                return Err(ToolResult::error(
+                    format!(
+                        "class_name {name} is taken by {other}, so {shown} was not written: Godot refuses two scripts with one class_name"
+                    ),
+                    &[
+                        "Choose another class_name",
+                        "Or change the script that has it with godot_read_script and godot_edit_script",
+                    ],
+                ));
+            }
+            if matches!(self.cli.class_kind(name).await, Ok(kind) if kind != ClassKind::Unknown) {
+                return Err(ToolResult::error(
+                    format!(
+                        "{name} is a class of the engine, so {shown} was not written: a script cannot have its name"
+                    ),
+                    &[&format!("Choose another class_name, such as My{name}")],
+                ));
+            }
+        }
+        if let Some(base) = extends_class
+            && matches!(self.cli.class_kind(base).await, Ok(ClassKind::Unknown))
+            && !project_has_class(project, target, base).await
+        {
+            return Err(ToolResult::error(
+                format!(
+                    "There is no class {base} to extend in the engine or the project, so {shown} was not written"
+                ),
+                &[
+                    "Check the spelling, upper and lower case included, such as Node2D or CharacterBody3D",
+                    "A script class must exist first: create the script that declares it",
+                    "When an extension of the project adds the class, open the project in the editor once, so that Godot lists the extension",
+                ],
+            ));
+        }
+        Ok(())
     }
 
     /// The editor's script tab for `res_path` when it is open, `None` when it is not or the editor
@@ -711,6 +784,27 @@ fn missing_argument(name: &str) -> ToolResult {
         format!("Missing required parameter: {name}"),
         &["Check the tool's inputSchema returned by tools/list"],
     )
+}
+
+/// The script of the project, other than `own`, that has the global class name `class`.
+async fn script_with_class(project: &Path, own: &Path, class: &str) -> Option<String> {
+    let (project, own, class) = (project.to_path_buf(), own.to_path_buf(), class.to_string());
+    crate::util::blocking(move || crate::godot::class_cache::holder(&project, &class, &own)).await
+}
+
+/// Whether the project itself may have a class `name` to extend: a script class, an autoload, or
+/// one from an extension, which only the project's own runs load.
+async fn project_has_class(project: &Path, own: &Path, name: &str) -> bool {
+    let has_text = |text: std::io::Result<String>| text.is_ok_and(|text| !text.trim().is_empty());
+    has_text(fs::read_to_string(project.join(".godot/extension_list.cfg")).await)
+        || fs::read_to_string(project.join("project.godot"))
+            .await
+            .is_ok_and(|text| {
+                crate::cli_runner::autoload_singletons(&text)
+                    .iter()
+                    .any(|autoload| autoload == name)
+            })
+        || script_with_class(project, own, name).await.is_some()
 }
 
 fn invalid_identifier(parameter: &str, value: &str) -> ToolResult {
@@ -1300,7 +1394,7 @@ fn build_catalog(feedback_mode: FeedbackMode) -> Vec<(Module, Vec<Tool>)> {
         ).destructive_idempotent(),
         tool(
             "godot_create_script",
-            "Creates a .gd file from content, or a header (extends_class, class_name, an empty _ready). Validated after writing: an invalid script is an error but stays for godot_edit_script. Refuses an existing file unless overwrite is true; an overwrite is refused while the editor tab has unsaved changes, else the tab reloads. Without the editor, a class_name is added to .godot/global_script_class_cache.cfg so runs know it at once.",
+            "Creates a .gd file from content, or a header (extends_class, class_name, an empty _ready). Validated after writing: an invalid script is an error but stays for godot_edit_script. Refuses a class_name another script or the engine has, and an existing file unless overwrite is true; an overwrite is refused while the editor tab has unsaved changes, else the tab reloads. Without the editor, a class_name is added to .godot/global_script_class_cache.cfg so runs know it at once.",
             json!({
                 "script_path": {
                     "type": "string",

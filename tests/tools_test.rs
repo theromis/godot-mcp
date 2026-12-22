@@ -383,6 +383,204 @@ async fn content_and_header_parameters_are_not_mixed() {
 }
 
 #[tokio::test]
+async fn both_names_of_the_script_path_are_refused_together() {
+    let project = project_dir();
+    let result = call(
+        "godot_create_script",
+        json!({"script_path": "res://one.gd", "file_path": "res://two.gd",
+               "project_path": project.path()}),
+    )
+    .await;
+    assert!(result.is_error, "{}", text(&result));
+    assert!(
+        text(&result).contains("script_path or its older name file_path, not both"),
+        "{}",
+        text(&result)
+    );
+    assert!(!project.path().join("one.gd").exists());
+    assert!(!project.path().join("two.gd").exists());
+}
+
+/// Both ways to give a new script `class_name name`: in the header and in the content.
+fn scripts_named(name: &str) -> [Value; 2] {
+    [
+        json!({"class_name": name}),
+        json!({"content": format!("extends Node\nclass_name {name}\n")}),
+    ]
+}
+
+/// Creates res://new.gd with `form` in `project`, with `engine` as Godot.
+async fn create_new(project: &Path, engine: PathBuf, form: &Value) -> ToolResult {
+    let cwd = tempfile::tempdir().expect("working dir");
+    let mut args = json!({"script_path": "res://new.gd", "project_path": project});
+    args.as_object_mut()
+        .expect("object")
+        .extend(form.as_object().expect("object").clone());
+    checked_manager(cwd.path(), engine)
+        .call_tool("godot_create_script", args)
+        .await
+}
+
+/// Godot refuses two scripts with one class_name, and which of them it refuses depends on the
+/// order it reads them in: a new file could stop an existing script from loading.
+#[tokio::test]
+async fn a_script_is_not_written_with_the_class_name_of_another_script() {
+    let project = project_dir();
+    std::fs::create_dir(project.path().join("actors")).expect("actors");
+    write_script(
+        project.path(),
+        "actors/player.gd",
+        b"extends Node\nclass_name SimPlayer\n",
+    );
+    // Without a class cache the scripts themselves say which names are taken.
+    assert!(cached_classes(project.path()).is_empty());
+    for form in scripts_named("SimPlayer") {
+        let result = create_new(project.path(), PathBuf::from("no-such-godot"), &form).await;
+        let shown = text(&result);
+        assert!(result.is_error, "{form}: {shown}");
+        assert!(
+            shown.contains("class_name SimPlayer is taken by res://actors/player.gd"),
+            "{shown}"
+        );
+        assert!(!project.path().join("new.gd").exists(), "{form}");
+    }
+
+    // The script that has the name keeps it when it is written again.
+    let same = call(
+        "godot_create_script",
+        json!({"script_path": "res://actors/player.gd", "class_name": "SimPlayer",
+               "overwrite": true, "project_path": project.path()}),
+    )
+    .await;
+    assert!(!same.is_error, "{}", text(&same));
+}
+
+/// A class of another language is known from the class cache only.
+#[tokio::test]
+async fn a_class_name_the_class_cache_lists_for_a_live_script_is_taken() {
+    let project = project_dir();
+    write_script(
+        project.path(),
+        "Lift.cs",
+        b"public partial class Lift : Node {}\n",
+    );
+    std::fs::create_dir_all(project.path().join(".godot")).expect("cache dir");
+    std::fs::write(
+        project.path().join(".godot/global_script_class_cache.cfg"),
+        "list=[{\n\"base\": &\"Node\",\n\"class\": &\"Lift\",\n\"icon\": \"\",\n\"is_abstract\": false,\n\"is_tool\": false,\n\"language\": &\"C#\",\n\"path\": \"res://Lift.cs\"\n}, {\n\"base\": &\"Node\",\n\"class\": &\"Gone\",\n\"icon\": \"\",\n\"is_abstract\": false,\n\"is_tool\": false,\n\"language\": &\"GDScript\",\n\"path\": \"res://gone.gd\"\n}]\n",
+    )
+    .expect("cache");
+    let taken = create_new(
+        project.path(),
+        PathBuf::from("no-such-godot"),
+        &json!({"class_name": "Lift"}),
+    )
+    .await;
+    assert!(taken.is_error, "{}", text(&taken));
+    assert!(text(&taken).contains("res://Lift.cs"), "{}", text(&taken));
+    assert!(!project.path().join("new.gd").exists());
+
+    // The script the cache lists for this name is gone, so the name is free.
+    let free = create_new(
+        project.path(),
+        PathBuf::from("no-such-godot"),
+        &json!({"class_name": "Gone"}),
+    )
+    .await;
+    assert!(!free.is_error, "{}", text(&free));
+    assert!(project.path().join("new.gd").exists());
+}
+
+#[tokio::test]
+async fn a_script_is_not_written_with_the_name_of_an_engine_class() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    // A class that can be made, and one that cannot.
+    for name in ["Node2D", "CanvasItem"] {
+        for form in scripts_named(name) {
+            let godot = common::classifying_godot(engine.path());
+            let result = create_new(project.path(), godot, &form).await;
+            let shown = text(&result);
+            assert!(result.is_error, "{form}: {shown}");
+            assert!(
+                shown.contains(&format!("{name} is a class of the engine")),
+                "{shown}"
+            );
+            assert!(!project.path().join("new.gd").exists(), "{form}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_script_is_not_written_for_a_base_class_nobody_has() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let create = |base: &'static str| {
+        let godot = common::classifying_godot(engine.path());
+        let root = project.path().to_path_buf();
+        async move { create_new(&root, godot, &json!({"extends_class": base})).await }
+    };
+    let new = project.path().join("new.gd");
+
+    let unknown = create("Node9D").await;
+    let shown = text(&unknown);
+    assert!(unknown.is_error, "{shown}");
+    assert!(shown.contains("no class Node9D to extend"), "{shown}");
+    assert!(!new.exists());
+
+    // The project's own classes and its autoloads can be extended by name.
+    let actor = "extends Node\nclass_name Actor\n";
+    write_script(project.path(), "actor.gd", actor.as_bytes());
+    godot_mcp::godot::class_cache::register(project.path(), "res://actor.gd", actor);
+    write_script(project.path(), "game_state.gd", b"extends Node\n");
+    std::fs::write(
+        project.path().join("project.godot"),
+        "config_version=5\n\n[autoload]\n\nGameState=\"*res://game_state.gd\"\n",
+    )
+    .expect("project settings");
+    for known in ["CanvasItem", "Actor", "GameState"] {
+        let made = create(known).await;
+        assert!(!made.is_error, "{known}: {}", text(&made));
+        std::fs::remove_file(&new).expect("remove the script");
+    }
+
+    // The engine is asked outside the project, so it cannot say what an extension of the project
+    // adds: the check after writing does.
+    std::fs::create_dir_all(project.path().join(".godot")).expect("cache dir");
+    std::fs::write(
+        project.path().join(".godot/extension_list.cfg"),
+        "res://addons/tree/tree.gdextension\n",
+    )
+    .expect("extension list");
+    let made = create("BehaviorTree").await;
+    assert!(!made.is_error, "{}", text(&made));
+}
+
+#[tokio::test]
+async fn a_script_made_from_a_header_is_validated_like_given_content() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let form = json!({"extends_class": "Node2D", "overwrite": true});
+
+    let valid = create_new(project.path(), quiet_godot(engine.path()), &form).await;
+    assert!(!valid.is_error, "{}", text(&valid));
+    assert!(text(&valid).contains("No parse errors"), "{}", text(&valid));
+
+    // The stand-in engine writes to stderr, which the headless check reads as a parse error.
+    let invalid = create_new(project.path(), fake_godot(engine.path()), &form).await;
+    let shown = text(&invalid);
+    assert!(invalid.is_error, "{shown}");
+    assert!(shown.contains("does not validate"), "{shown}");
+    assert!(shown.contains("NOISE_ON_STDERR"), "{shown}");
+
+    let unchecked = create_new(project.path(), PathBuf::from("no-such-godot"), &form).await;
+    let shown = text(&unchecked);
+    assert!(!unchecked.is_error, "{shown}");
+    assert!(shown.contains("extending 'Node2D'"), "{shown}");
+    assert!(shown.contains("not validated"), "{shown}");
+}
+
+#[tokio::test]
 async fn an_unknown_argument_is_refused_with_its_name_and_the_accepted_ones() {
     let project = project_dir();
     let result = call(
@@ -9345,11 +9543,13 @@ async fn create_and_edit_without_an_editor_keep_the_class_cache_up_to_date() {
                "project_path": project.path()}),
     )
     .await;
+    assert!(clash.is_error, "{}", text(&clash));
     assert!(
-        text(&clash).contains("already registered for res://taken.gd"),
+        text(&clash).contains("taken by res://taken.gd"),
         "{}",
         text(&clash)
     );
+    assert!(!project.path().join("clash.gd").exists());
     assert_eq!(
         cached_classes(project.path()),
         [("Taken".to_string(), "res://taken.gd".to_string())]
