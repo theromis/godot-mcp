@@ -5818,6 +5818,7 @@ async fn node_properties_step_through_the_scenes_own_resources() {
         ("Bare", glow, "Assign a resource"),
         ("Water", "material_override:script", "Refusing"),
         ("Water", "material_override:_private", "Refusing"),
+        ("Water", "material_override:resource_path", "Refusing"),
         ("Water", "visible:x", "not a resource"),
         (
             "Water",
@@ -7570,5 +7571,60 @@ async fn a_number_that_does_not_fit_is_refused_and_packed_arrays_keep_their_elem
         std::fs::read_to_string(&project_file).expect("project.godot"),
         stored,
         "a refused value changed project.godot"
+    );
+}
+
+/// `owner` and `scene_file_path` say how a node is saved: another owner leaves the node out of the
+/// saved scene, and another scene file writes it as an instance. Both are refused with the reason.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_property_that_would_drop_a_node_from_the_saved_scene_is_refused() {
+    let editor = start_editor(false).await;
+    let bridge = &editor.bridge;
+    let call = |command: &'static str, params: Value| async move {
+        bridge.send_command(command, params).await
+    };
+    call("open_scene", json!({"scene_path": "res://main.tscn"}))
+        .await
+        .expect("open main");
+    for (properties, needle) in [
+        (json!({"owner": null, "visible": false}), "saved scene"),
+        (json!({"owner": "../UI"}), "saved scene"),
+        (
+            json!({"scene_file_path": "res://big.tscn"}),
+            "godot_add_node",
+        ),
+    ] {
+        expect_error(
+            call(
+                "set_node_properties",
+                json!({"node_path": "Player", "properties": properties}),
+            )
+            .await,
+            needle,
+        );
+        expect_error(
+            call(
+                "add_node",
+                json!({"node_type": "Node2D", "node_name": "Late", "properties": properties}),
+            )
+            .await,
+            needle,
+        );
+    }
+    call(
+        "set_node_properties",
+        json!({"node_path": "Player", "properties": {"position": [1, 2]}}),
+    )
+    .await
+    .expect("another property");
+    call("save_scene", json!({})).await.expect("save");
+    let saved = std::fs::read_to_string(editor.project.join("main.tscn")).expect("saved scene");
+    assert!(
+        saved.contains("[node name=\"Player\" type=\"Node2D\" parent=\".\"")
+            && saved.contains("position = Vector2(1, 2)")
+            && !saved.contains("visible")
+            && !saved.contains("Late"),
+        "{saved}"
     );
 }

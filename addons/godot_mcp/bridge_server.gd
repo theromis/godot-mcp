@@ -1321,6 +1321,8 @@ func resolve_property(node: Node, prop_path: String, writing: bool) -> Dictionar
                     return {"error": "'%s' %s" % [prop_path, problem]}
         holder = located["target"]
         leaf = str(located["leaf"])
+    if writing and holder != node and PropertyValues.REFUSED_RESOURCE_PROPERTIES.has(leaf):
+        return {"error": "Refusing to set '%s': it is not part of the resource's data" % prop_path}
     for prop: Dictionary in holder.get_property_list():
         if prop["name"] == leaf:
             return {"object": holder, "property": leaf, "info": prop}
@@ -1409,6 +1411,13 @@ func new_meta_value(meta_name: String, raw: Variant) -> Dictionary:
             return {"value": int(number)}
     return {"value": raw}
 
+## Properties that say how a node is saved, which the editor keeps itself, with the reason why
+## each is not set by hand.
+const KEPT_BY_THE_EDITOR: Dictionary = {
+    "owner": "a node whose owner is not the scene's root is left out of the saved scene",
+    "scene_file_path": "it makes Godot save the node as an instance of that scene; add an instance with godot_add_node and its scene parameter",
+}
+
 ## Converts requested property values to the node's property types without setting any.
 ## Returns {"converted": Dictionary, "new_meta": Dictionary, "stepped": Dictionary,
 ## "problems": PackedStringArray}; new_meta holds metadata/<name> entries the node does not have
@@ -1447,6 +1456,9 @@ func convert_properties(target_node: Node, properties: Dictionary, root: Node, p
             continue
         if not known.has(prop_name):
             problems.append("Unknown property '%s' on %s" % [prop_name, target_node.get_class()])
+            continue
+        if KEPT_BY_THE_EDITOR.has(prop_name):
+            problems.append("%s is not set by hand: %s" % [prop_name, KEPT_BY_THE_EDITOR[prop_name]])
             continue
         var result: Dictionary
         if is_node_reference(known[prop_name]):
