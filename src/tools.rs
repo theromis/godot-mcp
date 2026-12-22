@@ -7,7 +7,7 @@ use crate::journal::EvidenceKind;
 use crate::lsp::LspHub;
 use crate::paths::{is_valid_identifier, res_display, resolve_in_project};
 use crate::protocol::{Tool, ToolAnnotations, ToolContent, ToolResult};
-use crate::validation::validate_arguments;
+use crate::validation::{MAX_EXACT_INTEGER, inexact_integer, validate_arguments};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -160,11 +160,26 @@ impl ToolManager {
                 &["Check tool name spelling against tools/list"],
             );
         };
-        if let Err(problem) = validate_arguments(&tool.input_schema, &args) {
-            let result = ToolResult::error(
+        let refused = match validate_arguments(&tool.input_schema, &args) {
+            Err(problem) => Some(ToolResult::error(
                 format!("Invalid arguments for {name}: {problem}"),
                 &["Check the tool's inputSchema returned by tools/list and retry"],
-            );
+            )),
+            // A setting's large integer goes to the editor as text.
+            Ok(()) if name == "godot_set_project_setting" => None,
+            Ok(()) => inexact_integer(&args, "").map(|(place, number)| {
+                ToolResult::error(
+                    format!(
+                        "Invalid arguments for {name}: {place} is {number}, which Godot could read as another number: JSON keeps whole numbers only up to {MAX_EXACT_INTEGER}"
+                    ),
+                    &[
+                        "For an int property or argument send the digits as a string, such as \"9007199254740993\"",
+                        "For a float write the number as one, such as 1.5e16",
+                    ],
+                )
+            }),
+        };
+        if let Some(result) = refused {
             self.observe(name, &result, EvidenceKind::InvalidArguments);
             return result;
         }

@@ -15,6 +15,7 @@ use crate::godot::class_cache;
 use crate::godot::{UidCacheUpdate, record_uids};
 use crate::paths::{res_display, resolve_in_project};
 use crate::protocol::{Tool, ToolResult};
+use crate::validation::{MAX_EXACT_INTEGER, inexact_integer};
 use serde_json::{Value, json};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -727,6 +728,49 @@ fn setting_change(args: &Value) -> Result<SettingChange<'_>, ToolResult> {
     }
 }
 
+/// The refusal of a value with a number Godot would store as another one: beyond its 64-bit
+/// integers, or in an array or object, which Godot reads from JSON.
+fn changed_number(value: &Value) -> Option<ToolResult> {
+    if let Value::Number(number) = value {
+        let too_large = number.is_u64() && number.as_i64().is_none();
+        return too_large.then(|| {
+            ToolResult::error(
+                format!(
+                    "value is {number}, which does not fit a 64-bit integer, the largest whole number Godot stores ({})",
+                    i64::MAX
+                ),
+                &["Store it as a string, or as a float such as 1.8e19"],
+            )
+        });
+    }
+    let (place, number) = inexact_integer(value, "value")?;
+    Some(ToolResult::error(
+        format!(
+            "{place} is {number}, which Godot could read as another number: JSON keeps whole numbers only up to {MAX_EXACT_INTEGER}"
+        ),
+        &[
+            "Pass the whole value as value_text, the way project.godot stores it, such as {\"id\": 9007199254740993}: Godot reads every digit there",
+            "Or store the number as a string",
+        ],
+    ))
+}
+
+/// The parameters for the editor. An integer JSON would change goes as `value_text`, which Godot
+/// reads digit by digit.
+fn setting_params(args: &Value) -> Value {
+    let mut params = for_editor(args, &[]);
+    let digits = args
+        .get("value")
+        .filter(|value| value.is_number())
+        .and_then(|value| inexact_integer(value, "value"))
+        .map(|(_, number)| number.to_string());
+    if let (Some(digits), Some(params)) = (digits, params.as_object_mut()) {
+        params.remove("value");
+        params.insert("value_text".to_string(), Value::String(digits));
+    }
+    params
+}
+
 async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
     if str_arg(args, "key").is_some_and(|key| key.starts_with("input/")) {
         return ToolResult::error(
@@ -740,6 +784,12 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
         Ok(change) => change,
         Err(result) => return result,
     };
+    if let SettingChange::Value(value) = &change
+        && let Some(refused) = changed_number(value)
+    {
+        return refused;
+    }
+    let params = setting_params(args);
     let replace_type = args.get("replace_type").and_then(Value::as_bool) == Some(true);
     let choice = match tools.editor_choice(args, true).await {
         Ok(choice) => choice,
@@ -752,7 +802,7 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
     } else {
         tools
             .bridge
-            .send_command("set_project_setting", for_editor(args, &[]))
+            .send_command("set_project_setting", params.clone())
             .await
     };
     match sent {
@@ -781,7 +831,7 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
                 LaunchedEditorState::Connected { project_dir } => {
                     return match tools
                         .bridge
-                        .send_command("set_project_setting", for_editor(args, &[]))
+                        .send_command("set_project_setting", params.clone())
                         .await
                     {
                         Ok(value) => editor_answer(
@@ -790,7 +840,7 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
                             },
                             value,
                         ),
-                        Err(error) if ignored_by_old_addon(&change, &error) => {
+                        Err(error) if ignored_by_old_addon(&params, &error) => {
                             old_addon_ignored(&change)
                         }
                         Err(error) => super::bridge_error_result(&error),
@@ -820,7 +870,7 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
                 SettingChange::Remove => remove_setting_on_disk(&file, key),
             }
         }
-        Err(error) if ignored_by_old_addon(&change, &error) => old_addon_ignored(&change),
+        Err(error) if ignored_by_old_addon(&params, &error) => old_addon_ignored(&change),
         Err(error) => super::bridge_error_result(&error),
     }
 }
@@ -845,8 +895,8 @@ fn old_addon_ignored(change: &SettingChange<'_>) -> ToolResult {
 /// An addon older than `remove` and `value_text` (bridge protocol 1 lists no parameters, so
 /// the server sends them) ignores them and refuses the missing value with this text. The addon
 /// that has them never answers it without a value.
-fn ignored_by_old_addon(change: &SettingChange<'_>, error: &McpError) -> bool {
-    !matches!(change, SettingChange::Value(_))
+fn ignored_by_old_addon(sent: &Value, error: &McpError) -> bool {
+    sent.get("value").is_none_or(Value::is_null)
         && error
             .to_string()
             .contains("value must be a string, number, boolean, array or object")
@@ -975,15 +1025,39 @@ impl StoredKind {
     }
 }
 
+/// The integer a value stands for, as the editor reads it: a whole number, or a string of digits.
+fn whole_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|float| float.fract() == 0.0 && float.abs() <= MAX_EXACT_INTEGER as f64)
+                .map(|float| float as i64)
+        }),
+        Value::String(digits) => digits.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// The text to store for `value`. A setting that already exists keeps its type: a value of
 /// another type would be written to `project.godot` and fail at the next load.
 fn render_setting(value: &Value, stored: Option<StoredKind>) -> Result<String, String> {
     let mismatch = |kind: StoredKind| {
+        let range = if kind == StoredKind::Whole {
+            format!(" (a whole number from {} to {})", i64::MIN, i64::MAX)
+        } else {
+            String::new()
+        };
         format!(
-            "This setting expects a {}; a value of another type is not stored. Change settings of other types in the editor's Project Settings.",
+            "This setting expects a {}{range}; a value of another type is not stored. Change settings of other types in the editor's Project Settings.",
             kind.name()
         )
     };
+    if stored == Some(StoredKind::Whole) {
+        return whole_of(value)
+            .map(|whole| whole.to_string())
+            .ok_or_else(|| mismatch(StoredKind::Whole));
+    }
     match value {
         Value::String(text) => match stored {
             None | Some(StoredKind::Text) => Ok(godot_string(text)),
@@ -996,16 +1070,6 @@ fn render_setting(value: &Value, stored: Option<StoredKind>) -> Result<String, S
         Value::Number(number) => match stored {
             None if number.is_f64() => Ok(format!("{:?}", number.as_f64().unwrap_or_default())),
             None => Ok(number.to_string()),
-            Some(StoredKind::Whole) => number
-                .as_i64()
-                .or_else(|| {
-                    number
-                        .as_f64()
-                        .filter(|float| float.fract() == 0.0 && float.abs() < 9.0e15)
-                        .map(|float| float as i64)
-                })
-                .map(|whole| whole.to_string())
-                .ok_or_else(|| mismatch(StoredKind::Whole)),
             Some(StoredKind::Fraction) => Ok(format!("{:?}", number.as_f64().unwrap_or_default())),
             Some(kind) => Err(mismatch(kind)),
         },
@@ -1781,7 +1845,11 @@ mod tests {
             Ok("648".to_string())
         );
         assert!(render_typed(&json!(2.5), &typed("int", None)).is_err());
-        assert!(render_typed(&json!("60"), &typed("int", None)).is_err());
+        assert_eq!(
+            render_typed(&json!("60"), &typed("int", None)).as_deref(),
+            Ok("60")
+        );
+        assert!(render_typed(&json!("sixty"), &typed("int", None)).is_err());
         assert_eq!(
             render_typed(&json!(1), &typed("float", None)),
             Ok("1.0".to_string())

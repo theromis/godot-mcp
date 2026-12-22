@@ -4,7 +4,38 @@
 //! Catching wrong types here gives the caller an immediate, specific error instead of a
 //! script error inside the editor that would only surface as a timeout.
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
+
+/// The largest whole number that JSON keeps (2^53 - 1). The editor and the running game read
+/// every JSON number as a 64-bit float, where a larger one may become another number.
+pub const MAX_EXACT_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// The first integer in `value` beyond [`MAX_EXACT_INTEGER`] in either direction, with its place
+/// (`properties.ids[1]`; `at` is the place of `value` itself).
+pub fn inexact_integer(value: &Value, at: &str) -> Option<(String, Number)> {
+    match value {
+        Value::Number(number) => {
+            let exact = match number.as_i64() {
+                Some(whole) => (-MAX_EXACT_INTEGER..=MAX_EXACT_INTEGER).contains(&whole),
+                None => !number.is_u64(),
+            };
+            (!exact).then(|| (at.to_string(), number.clone()))
+        }
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(index, item)| inexact_integer(item, &format!("{at}[{index}]"))),
+        Value::Object(map) => map.iter().find_map(|(key, item)| {
+            let place = if at.is_empty() {
+                key.clone()
+            } else {
+                format!("{at}.{key}")
+            };
+            inexact_integer(item, &place)
+        }),
+        _ => None,
+    }
+}
 
 pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<(), String> {
     let empty = Map::new();

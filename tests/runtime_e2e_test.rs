@@ -5702,6 +5702,8 @@ async fn set_resource_properties_without_an_editor_keeps_uids_and_unset_uniforms
         ),
         (json!({"shader_parameter/speed": "fast"}), "float"),
         (json!({"shader_parameter/flow": [1, 2, 3]}), "Vector2"),
+        (json!({"render_priority": 1e20}), "9007199254740991"),
+        (json!({"render_priority": "99999999999999999999"}), "64-bit"),
         (json!({"resource_path": "res://elsewhere.tres"}), "Refusing"),
         (json!({"shader": "res://pond_water.tres"}), "not a Shader"),
         // No Object is built from text, and a res:// path stays inside the project.
@@ -10757,4 +10759,119 @@ async fn run_output_lists_what_the_debugger_errors_tab_counts() {
         group_with(&after["debugger_errors"], "UNUSED_VARIABLE").is_some(),
         "{after}"
     );
+}
+
+/// The running game stores the number it was given or refuses it: 2.5 is not 2, a number beyond
+/// 64 bits is not the smallest integer, and text is not zero. A string of digits brings a 64-bit
+/// integer with every digit.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn the_game_refuses_a_number_that_does_not_fit() {
+    let _ = IGNORE;
+    let project = project();
+    std::fs::write(
+        project.path().join("scripts/probe.gd"),
+        "extends Node2D\n\nvar id: int = 5\nvar cell: Vector2i = Vector2i(1, 1)\nvar tint: Color = Color.WHITE\n\nfunc twice(value: int) -> int:\n\treturn value * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("scenes/main.tscn"),
+        "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://scripts/probe.gd\" id=\"1\"]\n\n[node name=\"Probe\" type=\"Node2D\"]\nscript = ExtResource(\"1\")\n",
+    )
+    .unwrap();
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({
+            "project_path": project.path(),
+            "scene": "res://scenes/main.tscn",
+            "mode": "process",
+            "headless": true
+        }),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+    let set = |properties: Value| {
+        let (tools, run_id) = (Arc::clone(&tools), run_id.clone());
+        async move {
+            call(
+                &tools,
+                "godot_game_set",
+                json!({"run_id": run_id, "path": ".", "properties": properties}),
+            )
+            .await
+        }
+    };
+
+    for (value, wanted) in [
+        (json!("9007199254740993"), 9_007_199_254_740_993_i64),
+        (json!(9_007_199_254_740_991_i64), 9_007_199_254_740_991),
+        (json!(7.0), 7),
+    ] {
+        let result = set(json!({"id": value})).await;
+        assert!(!result.is_error, "{value}: {}", text_of(&result));
+        assert_eq!(json_of(&result)["properties"]["id"], wanted, "{value}");
+    }
+    let cell = set(json!({"cell": [2_147_483_647, -3]})).await;
+    assert!(!cell.is_error, "{}", text_of(&cell));
+
+    for (properties, needle) in [
+        (json!({"id": 2.5}), "int"),
+        (json!({"id": 1e20}), "9007199254740991"),
+        (json!({"id": u64::MAX}), "9007199254740991"),
+        (json!({"id": "9223372036854775808"}), "64-bit"),
+        (json!({"id": "0x10"}), "int"),
+        (json!({"cell": [3_000_000_000_i64, 1]}), "Vector2i"),
+        (json!({"position": ["a", 5]}), "Vector2"),
+        (json!({"position": [1, 2, 3]}), "Vector2"),
+        (json!({"tint": ["red", 0, 0]}), "Color"),
+    ] {
+        let refused = set(properties.clone()).await;
+        let message = text_of(&refused);
+        assert!(refused.is_error, "{properties}: {message}");
+        assert!(message.contains(needle), "{properties}: {message}");
+    }
+    let kept = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": ".", "properties": ["id", "cell", "position"]}),
+    )
+    .await;
+    let kept = json_of(&kept)["properties"].clone();
+    assert_eq!(kept["id"], 7, "{kept}");
+    assert_eq!(kept["cell"], json!([2_147_483_647, -3]), "{kept}");
+    assert_eq!(json_number(&kept["position"][0]), 0.0, "{kept}");
+
+    let twice = |value: Value| {
+        let (tools, run_id) = (Arc::clone(&tools), run_id.clone());
+        async move {
+            call(
+                &tools,
+                "godot_game_call",
+                json!({"run_id": run_id, "path": ".", "method": "twice", "args": [value], "permit": ["twice"]}),
+            )
+            .await
+        }
+    };
+    let doubled = twice(json!(4_503_599_627_370_497_i64)).await;
+    assert!(!doubled.is_error, "{}", text_of(&doubled));
+    assert!(
+        text_of(&doubled).contains("9007199254740994"),
+        "{}",
+        text_of(&doubled)
+    );
+    for value in [json!(2.5), json!(1e20)] {
+        let refused = twice(value.clone()).await;
+        assert!(refused.is_error, "{value}: {}", text_of(&refused));
+        assert!(
+            text_of(&refused).contains("Argument 0"),
+            "{}",
+            text_of(&refused)
+        );
+    }
+
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
 }

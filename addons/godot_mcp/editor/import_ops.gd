@@ -19,6 +19,9 @@ const PARSED_TYPES: Array[int] = [
     TYPE_PACKED_VECTOR3_ARRAY, TYPE_PACKED_COLOR_ARRAY, TYPE_PACKED_VECTOR4_ARRAY,
 ]
 
+## The largest whole number that JSON keeps, as in core/property_values.gd.
+const MAX_EXACT_WHOLE: int = 9007199254740991
+
 ## The importer, the imported type and the parameters of import_file, each value as JSON can
 ## carry it (other types as their Godot text form), with its Godot type under "types".
 static func describe(import_file: String) -> Dictionary:
@@ -127,7 +130,7 @@ static func _plain(value: Variant) -> Variant:
 ## option's type when that type has a plain text form, such as Vector2(1, 1).
 static func _typed(value: Variant, old: Variant, had: bool) -> Dictionary:
     var kind: int = typeof(value)
-    var whole: bool = kind == TYPE_FLOAT and value == floorf(value) and absf(value) < 9.0e15
+    var whole: bool = kind == TYPE_FLOAT and value == floorf(value) and absf(value) <= MAX_EXACT_WHOLE
     if not had or typeof(old) == TYPE_NIL:
         if whole:
             return {"value": int(value)}

@@ -298,24 +298,32 @@ fn gdscript_function(source: &str, name: &str) -> String {
 
 /// The running game cannot load `core/property_values.gd`, so `runtime/ops/rt_live.gd` keeps a
 /// copy of the check that refuses value text building an Object or loading a Resource before
-/// `str_to_var` reads it, and so does the project setting script of the headless runner
-/// (`SETTING_TYPE_SCRIPT` in `src/cli_runner.rs`, indented with tabs). The copies must stay equal.
+/// `str_to_var` reads it, and of the check that a whole number fits. The copies must stay equal.
 #[test]
-fn the_game_refuses_object_text_as_the_editor_does() {
+fn the_game_refuses_object_text_and_unfit_numbers_as_the_editor_does() {
     let editor = read("addons/godot_mcp/core/property_values.gd");
     let game = read("addons/godot_mcp/runtime/ops/rt_live.gd");
-    let headless = read("src/cli_runner.rs");
-    for name in ["text_builds_no_object", "is_builtin_type_name"] {
-        let wanted = gdscript_function(&editor, name);
+    for name in [
+        "text_builds_no_object",
+        "is_builtin_type_name",
+        "whole_number",
+    ] {
         assert_eq!(
             gdscript_function(&game, name),
-            wanted,
+            gdscript_function(&editor, name),
             "{name} differs between runtime/ops/rt_live.gd and core/property_values.gd"
         );
-        assert_eq!(
-            gdscript_function(&headless, name).replace('\t', "    "),
-            wanted,
-            "{name} differs between src/cli_runner.rs and core/property_values.gd"
+    }
+    let imports = read("addons/godot_mcp/editor/import_ops.gd");
+    let limit = "const MAX_EXACT_WHOLE: int = 9007199254740991";
+    for (name, source) in [
+        ("property_values", editor),
+        ("rt_live", game),
+        ("import_ops", imports),
+    ] {
+        assert!(
+            source.lines().any(|line| line == limit),
+            "{name}.gd has another limit for whole numbers"
         );
     }
 }

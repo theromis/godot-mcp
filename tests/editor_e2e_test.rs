@@ -1786,7 +1786,7 @@ async fn project_settings_convert_the_same_text_forms_as_the_file_fallback() {
 
     for (key, value) in [
         ("application/boot_splash/bg_color", json!("#102b38")),
-        ("display/window/size/viewport_width", json!(1280)),
+        ("display/window/size/viewport_width", json!("1280")),
         ("display/window/size/viewport_height.mobile", json!(720.0)),
         ("physics/2d/default_gravity_vector", json!("Vector2(0, 2)")),
         ("custom/tuning/speed", json!(2.5)),
@@ -7407,5 +7407,168 @@ async fn an_older_addon_is_named_and_shaders_fall_back_to_their_file() {
         tool_text(&update).contains("restart_editor: true"),
         "{}",
         tool_text(&update)
+    );
+}
+
+/// Properties of every type that holds whole numbers, and of the packed arrays.
+const BOUNDS_SCRIPT: &str = r#"@tool
+class_name Bounds
+extends Node
+
+@export var id: int = 5
+@export var cell: Vector2i = Vector2i(1, 1)
+@export var area: Rect2i = Rect2i(0, 0, 1, 1)
+@export var ids: Array[int] = []
+@export var bytes: PackedByteArray = PackedByteArray()
+@export var small: PackedInt32Array = PackedInt32Array()
+@export var wide: PackedInt64Array = PackedInt64Array()
+@export var weights: PackedFloat32Array = PackedFloat32Array()
+@export var words: PackedStringArray = PackedStringArray()
+@export var outline: PackedVector2Array = PackedVector2Array()
+@export var tints: PackedColorArray = PackedColorArray()
+"#;
+
+/// A number that does not fit its property is refused, never stored as another one; every digit of
+/// a 64-bit integer arrives as a string; and each element of a packed array is converted by its
+/// own type, so `[[0, 0], [10, 0]]` is an outline and not a list of zeros.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_number_that_does_not_fit_is_refused_and_packed_arrays_keep_their_elements() {
+    let editor = start_editor_with(None, "", &[("bounds.gd", BOUNDS_SCRIPT)], "").await;
+    let bridge = &editor.bridge;
+    let call = |command: &'static str, params: Value| async move {
+        bridge.send_command(command, params).await
+    };
+    let props = || async {
+        call("get_node_properties", json!({"node_path": "Bounds"}))
+            .await
+            .expect("props")["properties"]
+            .clone()
+    };
+    call("open_scene", json!({"scene_path": "res://main.tscn"}))
+        .await
+        .expect("open main");
+    call(
+        "add_node",
+        json!({"parent_node_path": ".", "node_type": "Bounds", "node_name": "Bounds",
+               "properties": {"id": "9007199254740993", "outline": [[0, 0], [10, 0], {"x": 10, "y": 10}]}}),
+    )
+    .await
+    .expect("add bounds");
+    let read = props().await;
+    assert_eq!(read["id"]["value"], "9007199254740993", "{read}");
+    assert_eq!(
+        read["outline"]["value"], "PackedVector2Array(0, 0, 10, 0, 10, 10)",
+        "{read}"
+    );
+
+    let set = call(
+        "set_node_properties",
+        json!({"node_path": "Bounds", "properties": {
+            "id": "-9223372036854775808",
+            "cell": [-2_147_483_648_i64, 2_147_483_647],
+            "area": [1, 2, 3, 4],
+            "ids": ["9223372036854775807", 7.0],
+            "bytes": [0, 255],
+            "small": [-1, 2],
+            "wide": ["9007199254740993", 3],
+            "weights": [1, 2.5],
+            "words": ["a", "b"],
+            "tints": ["#ff0000", [0, 1, 0]]
+        }}),
+    )
+    .await
+    .expect("values that fit");
+    for (name, value) in [
+        ("id", "-9223372036854775808"),
+        ("cell", "Vector2i(-2147483648, 2147483647)"),
+        ("area", "Rect2i(1, 2, 3, 4)"),
+        ("ids", "Array[int]([9223372036854775807, 7])"),
+        ("small", "PackedInt32Array(-1, 2)"),
+        ("wide", "PackedInt64Array(9007199254740993, 3)"),
+        ("weights", "PackedFloat32Array(1, 2.5)"),
+        ("words", "PackedStringArray(\"a\", \"b\")"),
+        ("tints", "PackedColorArray(1, 0, 0, 1, 0, 1, 0, 1)"),
+    ] {
+        assert_eq!(set["applied"][name], value, "{name}: {set}");
+    }
+
+    let before = props().await;
+    for (name, value, needle) in [
+        ("id", json!(1e20), "9007199254740991"),
+        ("id", json!(9_007_199_254_740_992_i64), "9007199254740991"),
+        ("id", json!("9223372036854775808"), "64-bit"),
+        ("id", json!("-9223372036854775809"), "64-bit"),
+        ("id", json!("99999999999999999999"), "64-bit"),
+        ("id", json!("0x10"), "expected int"),
+        ("id", json!(2.5), "expected int"),
+        ("cell", json!([3_000_000_000_i64, 1]), "2147483647"),
+        ("cell", json!([1.5, 1]), "whole number"),
+        ("area", json!([0, 0, 1, 3_000_000_000_i64]), "2147483647"),
+        ("ids", json!([1, 1e20]), "element 1"),
+        ("bytes", json!([1, 256]), "element 1"),
+        ("bytes", json!([-1]), "255"),
+        ("small", json!([3_000_000_000_i64]), "2147483647"),
+        ("wide", json!([1, 2.5]), "element 1"),
+        ("weights", json!([1, "heavy"]), "element 1"),
+        ("words", json!(["a", 2]), "element 1"),
+        ("outline", json!([[0, 0], [1]]), "element 1"),
+        ("tints", json!(["#ff0000", "no colour"]), "element 1"),
+    ] {
+        expect_error(
+            call(
+                "set_node_properties",
+                json!({"node_path": "Bounds", "properties": {name: value}}),
+            )
+            .await,
+            needle,
+        );
+    }
+    assert_eq!(props().await, before, "a refused value changed the node");
+
+    // New metadata takes the same whole numbers as ints.
+    let kept = call(
+        "set_node_properties",
+        json!({"node_path": "Bounds", "properties": {"metadata/most": 9_007_199_254_740_991_i64}}),
+    )
+    .await
+    .expect("metadata");
+    assert_eq!(
+        kept["applied"]["metadata/most"], "9007199254740991",
+        "{kept}"
+    );
+
+    // Settings: an int setting refuses a number that does not fit or is not whole, and a packed
+    // array one that does not hold elements of its type.
+    let project_file = editor.project.join("project.godot");
+    let stored = std::fs::read_to_string(&project_file).expect("project.godot");
+    for (key, value, needle) in [
+        (
+            "display/window/size/viewport_width",
+            json!(1e20),
+            "9007199254740991",
+        ),
+        (
+            "display/window/size/viewport_width",
+            json!(100_000.5),
+            "expects a int",
+        ),
+        (
+            "application/config/features",
+            json!([4.8, "Mobile"]),
+            "expects a PackedStringArray",
+        ),
+    ] {
+        expect_error(
+            bridge
+                .send_command("set_project_setting", json!({"key": key, "value": value}))
+                .await,
+            needle,
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&project_file).expect("project.godot"),
+        stored,
+        "a refused value changed project.godot"
     );
 }

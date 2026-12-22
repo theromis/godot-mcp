@@ -43,6 +43,8 @@ const DENY: Array[String] = [
 ## Argument names by which an engine method names what it acts on: another method to call, a
 ## property to write, a notification to send.
 const TARGET_ARGS: Array[String] = ["method", "property", "property_path", "what"]
+## The largest whole number that JSON keeps, as in core/property_values.gd.
+const MAX_EXACT_WHOLE: int = 9007199254740991
 ## Engine methods with such an argument that only read (get, get_indexed, has_method,
 ## property_can_revert, property_get_revert): they stay allowed.
 const READ_PREFIXES: Array[String] = ["get", "has_", "property_"]
@@ -253,7 +255,7 @@ static func _prepare_leaf(name: String, looked: Dictionary, raw: Variant) -> Dic
         if R.is_err(loaded):
             return loaded
         return {"name": name, "container": container, "leaf": leaf, "current": current, "value": loaded["value"]}
-    var refused := _refused_text(raw, expected, "Property '%s'" % name)
+    var refused := _refused_value(raw, expected, "Property '%s'" % name)
     if not refused.is_empty():
         return refused
     var decoded: Variant = _coerce(raw, expected)
@@ -548,7 +550,7 @@ static func convert_args(raw: Array, arg_types: Array, method: String) -> Dictio
         var expected: int = TYPE_NIL
         if index < arg_types.size():
             expected = int(arg_types[index])
-        var refused := _refused_text(item, expected, "Argument %d for '%s'" % [index, method])
+        var refused := _refused_value(item, expected, "Argument %d for '%s'" % [index, method])
         if not refused.is_empty():
             return refused
         var coerced: Variant = _coerce(item, expected)
@@ -833,6 +835,26 @@ static func _whole_number(raw: Variant) -> Variant:
     return null
 
 
+## The int a value stands for: {"value": int}, or {"error": String} for a whole number that does
+## not fit, or {} when it is no whole number. A copy of the function in core/property_values.gd
+## (the game cannot load that file); tests/version_sync_test.rs checks that the two stay equal.
+static func whole_number(raw: Variant) -> Dictionary:
+    if raw is int:
+        return {"value": raw}
+    if raw is float and is_finite(raw) and raw == floorf(raw):
+        if absf(raw) <= MAX_EXACT_WHOLE:
+            return {"value": int(raw)}
+        return {"error": "%s is beyond %d, the largest whole number that JSON keeps: send the digits as a string" % [raw, MAX_EXACT_WHOLE]}
+    if raw is String and (raw as String).strip_edges().is_valid_int():
+        var digits: String = (raw as String).strip_edges()
+        var size: String = digits.lstrip("+-0")
+        var limit: String = "9223372036854775808" if digits.begins_with("-") else "9223372036854775807"
+        if size.length() < limit.length() or (size.length() == limit.length() and size <= limit):
+            return {"value": digits.to_int()}
+        return {"error": "%s does not fit a 64-bit integer (-9223372036854775808 to 9223372036854775807)" % digits}
+    return {}
+
+
 static func _need(rt: Node, params: Dictionary) -> Node:
     return rt.find_node(str(params.get("path", ".")))
 
@@ -868,19 +890,13 @@ static func _type_compatible(value: Variant, expected: int) -> bool:
 
 
 static func _coerce(value: Variant, expected: int) -> Variant:
-    if (expected == TYPE_INT or expected == TYPE_FLOAT) and (value is float or value is int):
-        if expected == TYPE_INT:
-            return int(value)
+    if expected == TYPE_INT:
+        # What is no whole number stays as it is and the caller refuses it: 2.5 is not 2.
+        return whole_number(value).get("value", value)
+    if expected == TYPE_FLOAT and (value is float or value is int):
         return float(value)
     if value is Array:
         var items: Array = value
-        if expected == TYPE_VECTOR2 and items.size() >= 2:
-            return Vector2(float(items[0]), float(items[1]))
-        if expected == TYPE_VECTOR3 and items.size() >= 3:
-            return Vector3(float(items[0]), float(items[1]), float(items[2]))
-        if expected == TYPE_COLOR and items.size() >= 3:
-            var alpha := float(items[3]) if items.size() > 3 else 1.0
-            return Color(float(items[0]), float(items[1]), float(items[2]), alpha)
         if expected == TYPE_NIL and items.size() == 2 and (items[0] is float or items[0] is int):
             return Vector2(float(items[0]), float(items[1]))
         var built_from_numbers: Variant = _numeric_value(expected, items)
@@ -892,7 +908,7 @@ static func _coerce(value: Variant, expected: int) -> Variant:
         return NodePath(value)
     # Any other typed value may be a Godot literal such as "Transform3D(...)", as in the editor tool.
     # An Object is never built from text: an Object(...) literal would create one in the game, even
-    # inside an array, so such text stays a String and the caller refuses it (_refused_text).
+    # inside an array, so such text stays a String and the caller refuses it (_refused_value).
     if value is String and expected != TYPE_NIL and expected != TYPE_STRING and expected != TYPE_OBJECT:
         if not text_builds_no_object(value):
             return value
@@ -905,10 +921,10 @@ static func _coerce(value: Variant, expected: int) -> Variant:
     return value
 
 
-## Builds an integer vector, a Vector4, a Quaternion or a Rect2 from a JSON array of numbers, the
-## shape godot_game_get returns for Vector2i and Vector3i, or null when the count is wrong or an
-## item is not a number. An integer type takes only whole numbers: 1.5 is refused, not truncated.
-## Rect2 and Rect2i take [x, y, width, height].
+## Builds a vector, a Color, a Quaternion or a Rect2 from a JSON array of numbers, the shape
+## godot_game_get returns for vectors, or null when the count is wrong or an item is not a number.
+## An integer type takes only whole numbers of 32 bits: 1.5 is refused, not truncated. Rect2 and
+## Rect2i take [x, y, width, height].
 static func _numeric_value(expected: int, items: Array) -> Variant:
     var wants_int: bool = expected in [TYPE_VECTOR2I, TYPE_VECTOR3I, TYPE_VECTOR4I, TYPE_RECT2I]
     var n: Array = []
@@ -916,13 +932,24 @@ static func _numeric_value(expected: int, items: Array) -> Variant:
         if not (item is int or item is float):
             return null
         if wants_int:
-            var whole: Variant = _whole_number(item)
-            if whole == null:
+            var whole: Variant = whole_number(item).get("value")
+            if whole == null or whole < -2147483648 or whole > 2147483647:
                 return null
             n.append(whole)
         else:
             n.append(float(item))
     match expected:
+        TYPE_VECTOR2:
+            if n.size() == 2:
+                return Vector2(n[0], n[1])
+        TYPE_VECTOR3:
+            if n.size() == 3:
+                return Vector3(n[0], n[1], n[2])
+        TYPE_COLOR:
+            if n.size() == 3:
+                return Color(n[0], n[1], n[2])
+            if n.size() == 4:
+                return Color(n[0], n[1], n[2], n[3])
         TYPE_VECTOR2I:
             if n.size() == 2:
                 return Vector2i(n[0], n[1])
@@ -947,10 +974,15 @@ static func _numeric_value(expected: int, items: Array) -> Variant:
     return null
 
 
-## The refusal for a value text _coerce would parse that builds an Object or loads a Resource
-## (Object(...), Resource(...) and other constructors that are not built-in types), or {} when
-## the value is not such a text.
-static func _refused_text(value: Variant, expected: int, what: String) -> Dictionary:
+## The refusal for a whole number that does not fit an int, and for a value text _coerce would
+## parse that builds an Object or loads a Resource (Object(...), Resource(...) and other
+## constructors that are not built-in types), or {} when the value is neither.
+static func _refused_value(value: Variant, expected: int, what: String) -> Dictionary:
+    if expected == TYPE_INT:
+        var whole := whole_number(value)
+        if whole.has("error"):
+            return R.err(R.BAD_PARAMS, "%s: %s. Nothing was changed." % [what, whole["error"]])
+        return {}
     if not value is String or expected == TYPE_NIL or expected == TYPE_STRING or expected == TYPE_OBJECT:
         return {}
     if expected == TYPE_STRING_NAME or expected == TYPE_NODE_PATH or text_builds_no_object(value):

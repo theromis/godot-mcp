@@ -1405,7 +1405,7 @@ func new_meta_value(meta_name: String, raw: Variant) -> Dictionary:
         return {"error": "null removes metadata and cannot create it; pass a value"}
     if typeof(raw) == TYPE_FLOAT:
         var number: float = raw
-        if is_finite(number) and number == floorf(number) and absf(number) < 9.0e15:
+        if is_finite(number) and number == floorf(number) and absf(number) <= PropertyValues.MAX_EXACT_WHOLE:
             return {"value": int(number)}
     return {"value": raw}
 
@@ -2452,10 +2452,8 @@ func _defined_setting_key(key: String) -> String:
 func _setting_from_value(value: Variant, type: int) -> Variant:
     if (type == TYPE_DICTIONARY or type == TYPE_ARRAY) and typeof(value) == type:
         return _setting_from_json(value)
-    if type >= TYPE_PACKED_BYTE_ARRAY and type < TYPE_MAX and value is Array:
-        var packed: Variant = type_convert(_setting_from_json(value), type)
-        if typeof(packed) == type:
-            return packed
+    if value is Array and PropertyValues.PACKED_ELEMENTS.has(type):
+        return PropertyValues.packed_array_from(type, value).get("value")
     if not value is String:
         return null
     var text: String = (value as String).strip_edges()
@@ -2500,7 +2498,7 @@ func _setting_from_json(value: Variant) -> Variant:
         return items
     if typeof(value) == TYPE_FLOAT:
         var number: float = value
-        if is_finite(number) and number == floorf(number) and absf(number) < 9.0e15:
+        if is_finite(number) and number == floorf(number) and absf(number) <= PropertyValues.MAX_EXACT_WHOLE:
             return int(number)
     return value
 
@@ -2528,8 +2526,9 @@ func _coerce_setting(current: Variant, value: Variant) -> Dictionary:
             if value is bool:
                 return {"value": value}
         TYPE_INT:
-            if (value is float or value is int) and not value is bool and is_equal_approx(floorf(float(value)), float(value)):
-                return {"value": int(value)}
+            var whole: Dictionary = PropertyValues.whole_number(value)
+            if not whole.is_empty():
+                return whole
         TYPE_FLOAT:
             if (value is float or value is int) and not value is bool:
                 return {"value": float(value)}

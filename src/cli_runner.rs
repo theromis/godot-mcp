@@ -428,7 +428,7 @@ func _typed(value: Variant, old: Variant) -> Variant:
 	if typeof(value) == TYPE_FLOAT:
 		if typeof(old) == TYPE_FLOAT:
 			return value
-		if value == floorf(value) and absf(value) < 9.0e15:
+		if value == floorf(value) and absf(value) <= 9007199254740991:
 			return int(value)
 	return value
 
@@ -582,10 +582,12 @@ pub struct SettingType {
 /// an int. The text it answers is one line: strings in it are escaped. `importer_defaults/<name>`
 /// with nothing stored is a Dictionary. A request with `text` instead of `value` is a value text
 /// parsed as project.godot is (`str_to_var`, built-in constructors only), answered with the
-/// value's own type and its text beside the setting's type. The editor runs the same rules (`_setting_from_value` in
-/// `addons/godot_mcp/bridge_server.gd`).
+/// value's own type and its text beside the setting's type. The editor runs the same rules
+/// (`_setting_from_value` in `addons/godot_mcp/bridge_server.gd`), and both use
+/// `core/property_values.gd`, copied next to the request, for packed arrays and value texts.
 const SETTING_TYPE_SCRIPT: &str = r#"extends SceneTree
 
+const Values: GDScript = preload("res://property_values.gd")
 const PLAIN_TYPES: Array[int] = [TYPE_STRING, TYPE_BOOL, TYPE_INT, TYPE_FLOAT]
 ## A setting under this prefix that is neither stored nor defined is an importer's defaults: a
 ## Dictionary of import options, as the Import dock's "Set as Default" stores it.
@@ -607,7 +609,7 @@ func _answer() -> Dictionary:
 	var type: int = TYPE_NIL
 	if request.has("stored"):
 		var stored: String = str(request["stored"]).strip_edges()
-		if stored.begins_with("Object(") or not text_builds_no_object(stored):
+		if stored.begins_with("Object(") or not Values.text_builds_no_object(stored):
 			return {"type": "Object"}
 		var current: Variant = str_to_var(stored)
 		if current == null:
@@ -651,7 +653,7 @@ func _parse_text(raw: String) -> Dictionary:
 	var text: String = raw.strip_edges()
 	if text.is_empty():
 		return {"error": "value_text is empty: give a value as project.godot stores it, such as Vector2i(1152, 648) or {\"key\": 1}"}
-	if text.begins_with("Object(") or not text_builds_no_object(text):
+	if text.begins_with("Object(") or not Values.text_builds_no_object(text):
 		return {"error": "value_text uses a constructor that is not a built-in type (an Object or a Resource) or a ; comment; only built-in types such as Vector4(0, 1, 0, 0) or Color(1, 1, 1, 1) are parsed"}
 	var parsed: Variant = str_to_var(text)
 	if parsed == null:
@@ -675,10 +677,8 @@ func _defined_key(key: String) -> String:
 func _convert(value: Variant, type: int) -> Variant:
 	if (type == TYPE_DICTIONARY or type == TYPE_ARRAY) and typeof(value) == type:
 		return _from_json(value)
-	if type >= TYPE_PACKED_BYTE_ARRAY and type < TYPE_MAX and value is Array:
-		var packed: Variant = type_convert(_from_json(value), type)
-		if typeof(packed) == type:
-			return packed
+	if value is Array and Values.PACKED_ELEMENTS.has(type):
+		return Values.packed_array_from(type, value).get("value")
 	if not value is String:
 		return null
 	var text: String = (value as String).strip_edges()
@@ -692,7 +692,7 @@ func _convert(value: Variant, type: int) -> Variant:
 			return StringName(value)
 		TYPE_NODE_PATH:
 			return NodePath(value)
-	if type == TYPE_OBJECT or not _opens_as(text, type) or not text_builds_no_object(text):
+	if type == TYPE_OBJECT or not _opens_as(text, type) or not Values.text_builds_no_object(text):
 		return null
 	var parsed: Variant = str_to_var(text)
 	if typeof(parsed) == type:
@@ -707,52 +707,6 @@ func _opens_as(text: String, type: int) -> bool:
 	if type == TYPE_ARRAY:
 		return text.begins_with("[") or text.begins_with("Array[")
 	return text.begins_with(type_string(type) + "(")
-
-
-## Whether every constructor in a value text, outside its strings, is a built-in type other than
-## Object, so parsing it creates no Object and loads no Resource. A copy of the function in
-## addons/godot_mcp/core/property_values.gd; tests/version_sync_test.rs checks that they stay equal.
-static func text_builds_no_object(text: String) -> bool:
-	var in_string: bool = false
-	var escaped: bool = false
-	var word: String = ""
-	var last_word: String = ""
-	for character: String in text:
-		if in_string:
-			if escaped:
-				escaped = false
-			elif character == "\\":
-				escaped = true
-			elif character == "\"":
-				in_string = false
-			continue
-		if character == "_" or (character >= "a" and character <= "z") or (character >= "A" and character <= "Z") or (character >= "0" and character <= "9"):
-			word += character
-			continue
-		if not word.is_empty():
-			last_word = word
-			word = ""
-		if character == "\"":
-			in_string = true
-		elif character == ";":
-			# The parser reads ; outside a string as a comment to the end of the line, and a quote
-			# in it would make this scan see a string the parser skips. Godot never writes one.
-			return false
-		elif character == "(":
-			if last_word.is_empty() or last_word == "Object" or not is_builtin_type_name(last_word):
-				return false
-			last_word = ""
-		elif character != " " and character != "\t" and character != "\n" and character != "\r" and character != "[" and character != "]":
-			last_word = ""
-	return not in_string
-
-
-## Whether a name is a built-in Variant type other than Object.
-static func is_builtin_type_name(type_name: String) -> bool:
-	for type: int in range(TYPE_NIL + 1, TYPE_MAX):
-		if type != TYPE_OBJECT and type_string(type) == type_name:
-			return true
-	return false
 
 
 ## A JSON value as a setting holds it: a whole number becomes an int (JSON does not tell 3 from
@@ -770,7 +724,7 @@ func _from_json(value: Variant) -> Variant:
 		return items
 	if typeof(value) == TYPE_FLOAT:
 		var number: float = value
-		if is_finite(number) and number == floorf(number) and absf(number) < 9.0e15:
+		if is_finite(number) and number == floorf(number) and absf(number) <= Values.MAX_EXACT_WHOLE:
 			return int(number)
 	return value
 
@@ -1136,6 +1090,7 @@ impl CliRunner {
     ) -> Result<SettingType> {
         std::fs::write(dir.join("project.godot"), "config_version=5\n")?;
         std::fs::write(dir.join("request.json"), request.to_string())?;
+        std::fs::write(dir.join("property_values.gd"), PROPERTY_VALUES_SOURCE)?;
         let script = dir.join("setting_type.gd");
         std::fs::write(&script, SETTING_TYPE_SCRIPT)?;
         let mut command = Command::new(&self.godot_binary);

@@ -1518,40 +1518,50 @@ async fn project_setting_without_an_editor_refuses_a_value_of_another_type() {
     .await;
     assert!(color.is_error, "{}", text(&color));
     assert!(text(&color).contains("expects a Color"), "{}", text(&color));
-    let width = set(
-        r#"{"type":"int"}"#,
-        "display/window/size/viewport_width",
-        json!("1280"),
-    )
-    .await;
-    assert!(width.is_error, "{}", text(&width));
-    assert!(text(&width).contains("expects a int"), "{}", text(&width));
-    let fraction = set(
-        r#"{"type":"int"}"#,
-        "display/window/size/viewport_width",
+    for unfit in [
+        json!("wide"),
+        json!("9223372036854775808"),
         json!(1280.5),
-    )
-    .await;
-    assert!(fraction.is_error, "{}", text(&fraction));
+        json!(1e20),
+        json!(true),
+    ] {
+        let width = set(
+            r#"{"type":"int"}"#,
+            "display/window/size/viewport_width",
+            unfit.clone(),
+        )
+        .await;
+        assert!(width.is_error, "{unfit}: {}", text(&width));
+        assert!(text(&width).contains("expects a int"), "{}", text(&width));
+        assert!(
+            text(&width).contains("9223372036854775807"),
+            "{}",
+            text(&width)
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(&project_file).expect("project.godot"),
         FROG_PROJECT,
         "a refused value changed project.godot"
     );
 
-    // An int stays an int, also when it comes as 1280.0.
-    let stored = set(
-        r#"{"type":"int"}"#,
-        "display/window/size/viewport_width",
-        json!(1280.0),
-    )
-    .await;
-    assert!(!stored.is_error, "{}", text(&stored));
-    let text_after = std::fs::read_to_string(&project_file).expect("project.godot");
-    assert!(
-        text_after.ends_with("window/stretch/mode=\"viewport\"\nwindow/size/viewport_width=1280\n"),
-        "{text_after}"
-    );
+    // An int stays an int, also when it comes as 1280.0 or as a string of digits.
+    for (whole, digits) in [(json!(1280.0), "1280"), (json!("0720"), "720")] {
+        let stored = set(
+            r#"{"type":"int"}"#,
+            "display/window/size/viewport_width",
+            whole,
+        )
+        .await;
+        assert!(!stored.is_error, "{}", text(&stored));
+        let text_after = std::fs::read_to_string(&project_file).expect("project.godot");
+        assert!(
+            text_after.ends_with(&format!(
+                "window/stretch/mode=\"viewport\"\nwindow/size/viewport_width={digits}\n"
+            )),
+            "{text_after}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1663,7 +1673,7 @@ async fn project_setting_without_an_editor_converts_with_the_real_engine() {
     std::fs::write(&project_file, FROG_PROJECT).expect("project.godot");
     for (key, value) in [
         ("application/boot_splash/bg_color", json!("#102b38")),
-        ("display/window/size/viewport_width", json!(1280)),
+        ("display/window/size/viewport_width", json!("1280")),
         ("display/window/size/viewport_height.mobile", json!(720.0)),
         ("physics/2d/default_gravity_vector", json!("Vector2(0, 2)")),
         ("custom/tuning/speed", json!(2.5)),
@@ -1686,6 +1696,8 @@ async fn project_setting_without_an_editor_converts_with_the_real_engine() {
         ),
         ("physics/2d/default_gravity_vector", json!(2)),
         ("display/window/size/viewport_width", json!(1280.5)),
+        ("display/window/size/viewport_width", json!(1e20)),
+        ("application/config/features", json!([4.8, "Mobile"])),
     ] {
         let result = set_with_engine(
             godot.clone(),
@@ -10675,5 +10687,217 @@ async fn run_output_answers_the_editors_kept_debugger_errors_after_its_game_ende
             .as_str()
             .is_some_and(|message| message.contains("Debugger > Errors")),
         "{answer}"
+    );
+}
+
+/// The editor and the running game read every JSON number as a 64-bit float, so an integer they
+/// would read as another number is refused before anything is sent. The answer names the integer,
+/// its place and the limit.
+#[tokio::test]
+async fn an_integer_json_cannot_carry_is_refused_before_it_is_sent() {
+    let bridge = common::MockBridge::start(|command| {
+        common::Reply::Ok(json!({"from_editor": command["type"]}))
+    })
+    .await;
+    let manager = manager_of(&bridge);
+    for (tool, args, number, place) in [
+        (
+            "godot_set_node_properties",
+            json!({"node_path": "Player", "properties": {"hp": 1, "steam_id": 9_007_199_254_740_993_i64}}),
+            "9007199254740993",
+            "properties.steam_id",
+        ),
+        (
+            "godot_set_node_properties",
+            json!({"node_path": "Player", "properties": {"ids": [1, {"own": -9_007_199_254_740_992_i64}]}}),
+            "-9007199254740992",
+            "properties.ids[1].own",
+        ),
+        (
+            "godot_add_node",
+            json!({"node_type": "Node2D", "node_name": "A", "properties": {"metadata/id": 76_561_198_000_000_001_i64}}),
+            "76561198000000001",
+            "properties.metadata/id",
+        ),
+        (
+            "godot_set_resource_properties",
+            json!({"resource_path": "res://a.tres", "properties": {"id": u64::MAX}}),
+            "18446744073709551615",
+            "properties.id",
+        ),
+        (
+            "godot_set_import_params",
+            json!({"path": "res://a.png", "params": {"process/size_limit": 9_007_199_254_740_992_i64}}),
+            "9007199254740992",
+            "params.process/size_limit",
+        ),
+        (
+            "godot_set_export_preset",
+            json!({"name": "Web", "options": {"version/code": 9_007_199_254_740_992_i64}}),
+            "9007199254740992",
+            "options.version/code",
+        ),
+        (
+            "godot_game_set",
+            json!({"path": ".", "properties": {"steam_id": 9_007_199_254_740_993_i64}}),
+            "9007199254740993",
+            "properties.steam_id",
+        ),
+        (
+            "godot_game_call",
+            json!({"path": ".", "method": "greet", "permit": ["greet"], "args": ["hi", 9_007_199_254_740_993_i64]}),
+            "9007199254740993",
+            "args[1]",
+        ),
+        (
+            "godot_game_wait",
+            json!({"node": ".", "property": "steam_id", "op": "eq", "value": 9_007_199_254_740_993_i64}),
+            "9007199254740993",
+            "value",
+        ),
+    ] {
+        let result = Arc::clone(&manager).call_tool(tool, args).await;
+        let message = text(&result);
+        assert!(result.is_error, "{tool}: {message}");
+        for part in [number, place, "9007199254740991"] {
+            assert!(message.contains(part), "{tool}: {part} missing: {message}");
+        }
+    }
+    let changing: Vec<Value> = bridge
+        .received()
+        .into_iter()
+        .filter(|command| {
+            command["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("set_") || kind == "add_node")
+        })
+        .collect();
+    assert!(changing.is_empty(), "{changing:?}");
+}
+
+#[tokio::test]
+async fn numbers_json_carries_exactly_are_sent_as_they_are() {
+    let bridge = common::MockBridge::start(|command| {
+        common::Reply::Ok(json!({"from_editor": command["type"]}))
+    })
+    .await;
+    let properties = json!({
+        "most": 9_007_199_254_740_991_i64,
+        "least": -9_007_199_254_740_991_i64,
+        "far": 1e300,
+        "digits": "9007199254740993",
+        "list": [1, 2.5]
+    });
+    let result = manager_of(&bridge)
+        .call_tool(
+            "godot_set_node_properties",
+            json!({"node_path": "Player", "properties": properties}),
+        )
+        .await;
+    assert!(!result.is_error, "{}", text(&result));
+    let sent = bridge
+        .received()
+        .into_iter()
+        .find(|command| command["type"] == "set_node_properties")
+        .expect("the command was sent");
+    assert_eq!(sent["params"]["properties"], properties, "{sent}");
+}
+
+/// A whole number that JSON would change goes to the editor as text, which Godot reads digit by
+/// digit, so the setting is the same as the one written without an editor.
+#[tokio::test]
+async fn a_setting_integer_beyond_json_reaches_the_editor_as_text() {
+    let project = project_dir();
+    let (bridge, manager) = manager_with_editor(
+        project.path(),
+        &["set_project_setting"],
+        PathBuf::from("unused-godot"),
+    )
+    .await;
+    let set = |value: Value| {
+        Arc::clone(&manager).call_tool(
+            "godot_set_project_setting",
+            json!({"key": "custom/ids/steam", "value": value}),
+        )
+    };
+    let large = set(json!(-9_007_199_254_740_993_i64)).await;
+    assert!(!large.is_error, "{}", text(&large));
+    let small = set(json!(1280)).await;
+    assert!(!small.is_error, "{}", text(&small));
+    let sent: Vec<Value> = bridge
+        .received()
+        .into_iter()
+        .filter(|command| command["type"] == "set_project_setting")
+        .map(|command| command["params"].clone())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"key": "custom/ids/steam", "value_text": "-9007199254740993"}),
+            json!({"key": "custom/ids/steam", "value": 1280}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_setting_that_would_become_another_number_is_refused_with_and_without_an_editor() {
+    let project = project_dir();
+    let project_file = project.path().join("project.godot");
+    let before = std::fs::read_to_string(&project_file).expect("project.godot");
+    let (bridge, manager) = manager_with_editor(
+        project.path(),
+        &["set_project_setting"],
+        PathBuf::from("unused-godot"),
+    )
+    .await;
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, _) = common::setting_godot(engine.path(), r#"{"defined":false}"#);
+    for (value, needle) in [
+        (json!(u64::MAX), "64-bit"),
+        (json!({"id": 9_007_199_254_740_993_i64}), "value_text"),
+        (json!([1, [9_007_199_254_740_993_i64]]), "value_text"),
+    ] {
+        let live = Arc::clone(&manager)
+            .call_tool(
+                "godot_set_project_setting",
+                json!({"key": "custom/ids/steam", "value": value}),
+            )
+            .await;
+        assert!(live.is_error, "{value}: {}", text(&live));
+        assert!(text(&live).contains(needle), "{value}: {}", text(&live));
+        let offline = set_with_engine(
+            godot.clone(),
+            json!({"key": "custom/ids/steam", "value": value, "project_path": project.path()}),
+        )
+        .await;
+        assert!(offline.is_error, "{value}: {}", text(&offline));
+        assert!(
+            text(&offline).contains(needle),
+            "{value}: {}",
+            text(&offline)
+        );
+    }
+    assert!(
+        bridge
+            .received()
+            .iter()
+            .all(|command| command["type"] != "set_project_setting"),
+        "a refused value reached the editor"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&project_file).expect("project.godot"),
+        before
+    );
+    // One number keeps every digit without an editor.
+    let exact = set_with_engine(
+        godot,
+        json!({"key": "custom/ids/steam", "value": 9_007_199_254_740_993_i64, "project_path": project.path()}),
+    )
+    .await;
+    assert!(!exact.is_error, "{}", text(&exact));
+    let written = std::fs::read_to_string(&project_file).expect("project.godot");
+    assert!(
+        written.contains("ids/steam=9007199254740993\n"),
+        "{written}"
     );
 }

@@ -21,6 +21,28 @@ const OBJECT_FIELDS: Dictionary = {
     TYPE_COLOR: ["r", "g", "b", "a"],
 }
 
+## The largest whole number that JSON keeps (2^53 - 1): Godot reads every JSON number as a 64-bit
+## float, so a larger one may have been another number when it was sent.
+const MAX_EXACT_WHOLE: int = 9007199254740991
+
+## The limits of the components of the integer vectors and of PackedInt32Array.
+const INT32_MIN: int = -2147483648
+const INT32_MAX: int = 2147483647
+
+## The element type of each packed array.
+const PACKED_ELEMENTS: Dictionary = {
+    TYPE_PACKED_BYTE_ARRAY: TYPE_INT,
+    TYPE_PACKED_INT32_ARRAY: TYPE_INT,
+    TYPE_PACKED_INT64_ARRAY: TYPE_INT,
+    TYPE_PACKED_FLOAT32_ARRAY: TYPE_FLOAT,
+    TYPE_PACKED_FLOAT64_ARRAY: TYPE_FLOAT,
+    TYPE_PACKED_STRING_ARRAY: TYPE_STRING,
+    TYPE_PACKED_VECTOR2_ARRAY: TYPE_VECTOR2,
+    TYPE_PACKED_VECTOR3_ARRAY: TYPE_VECTOR3,
+    TYPE_PACKED_VECTOR4_ARRAY: TYPE_VECTOR4,
+    TYPE_PACKED_COLOR_ARRAY: TYPE_COLOR,
+}
+
 static func property_type_name(info: Dictionary) -> String:
     var type_id: int = info["type"]
     if type_id == TYPE_OBJECT:
@@ -37,6 +59,34 @@ static func property_type_name(info: Dictionary) -> String:
             var value_name: String = "Variant" if entries["value"].is_empty() else property_type_name(entries["value"])
             return "Dictionary[%s, %s]" % [key_name, value_name]
     return type_string(type_id)
+
+## The int a value stands for: {"value": int}, or {"error": String} for a whole number that does
+## not fit, or {} when it is no whole number. A number beyond MAX_EXACT_WHOLE has to come as a
+## string of digits. The running game keeps a copy in runtime/ops/rt_live.gd;
+## tests/version_sync_test.rs checks that the two stay equal.
+static func whole_number(raw: Variant) -> Dictionary:
+    if raw is int:
+        return {"value": raw}
+    if raw is float and is_finite(raw) and raw == floorf(raw):
+        if absf(raw) <= MAX_EXACT_WHOLE:
+            return {"value": int(raw)}
+        return {"error": "%s is beyond %d, the largest whole number that JSON keeps: send the digits as a string" % [raw, MAX_EXACT_WHOLE]}
+    if raw is String and (raw as String).strip_edges().is_valid_int():
+        var digits: String = (raw as String).strip_edges()
+        var size: String = digits.lstrip("+-0")
+        var limit: String = "9223372036854775808" if digits.begins_with("-") else "9223372036854775807"
+        if size.length() < limit.length() or (size.length() == limit.length() and size <= limit):
+            return {"value": digits.to_int()}
+        return {"error": "%s does not fit a 64-bit integer (-9223372036854775808 to 9223372036854775807)" % digits}
+    return {}
+
+## Names the first number that is not a whole one from low to high; "" when all of them are.
+static func unfit_integer(numbers: Array, low: int, high: int) -> String:
+    for index: int in numbers.size():
+        var whole: Dictionary = whole_number(numbers[index])
+        if not whole.has("value") or whole["value"] < low or whole["value"] > high:
+            return "element %d: %s is not a whole number from %d to %d" % [index, describe_value(numbers[index]), low, high]
+    return ""
 
 ## Builds a vector-like value from a list of numbers; returns null if the count is wrong.
 static func build_numeric_value(expected: int, n: Array) -> Variant:
@@ -199,6 +249,22 @@ static func typed_array_from(element: Dictionary, items: Array) -> Dictionary:
     var typing: Array = container_typing(element)
     return {"value": Array(values, typing[0], typing[1], typing[2])}
 
+## Builds a packed array from JSON items, each converted as a property of the element type is.
+## Returns {"value": Variant} or {"error": String} naming the first one that does not convert.
+static func packed_array_from(expected: int, items: Array) -> Dictionary:
+    var element: Dictionary = {"type": PACKED_ELEMENTS[expected], "hint": PROPERTY_HINT_NONE, "hint_string": "", "class_name": ""}
+    var built: Dictionary = typed_array_from(element, items)
+    if built.has("error"):
+        return built
+    var problem: String = ""
+    if expected == TYPE_PACKED_BYTE_ARRAY:
+        problem = unfit_integer(built["value"], 0, 255)
+    elif expected == TYPE_PACKED_INT32_ARRAY:
+        problem = unfit_integer(built["value"], INT32_MIN, INT32_MAX)
+    if not problem.is_empty():
+        return {"error": problem}
+    return {"value": type_convert(built["value"], expected)}
+
 ## Builds a typed dictionary from JSON or parsed entries. JSON keys are always strings, so a key
 ## is converted like an element. Returns {"value": Dictionary} or {"error": String}.
 static func typed_dictionary_from(key_element: Dictionary, value_element: Dictionary, items: Dictionary) -> Dictionary:
@@ -227,10 +293,9 @@ static func convert_property_value(info: Dictionary, raw: Variant) -> Dictionary
             if raw is bool:
                 return {"value": raw}
         TYPE_INT:
-            if raw is int:
-                return {"value": raw}
-            if raw is float and raw == floorf(raw):
-                return {"value": int(raw)}
+            var whole: Dictionary = whole_number(raw)
+            if not whole.is_empty():
+                return whole
         TYPE_FLOAT:
             if raw is float or raw is int:
                 return {"value": float(raw)}
@@ -250,7 +315,12 @@ static func convert_property_value(info: Dictionary, raw: Variant) -> Dictionary
                 if parsed_color != sentinel:
                     return {"value": parsed_color}
             if raw is Array or raw is Dictionary:
-                var built: Variant = build_numeric_value(expected, numbers_from(raw, OBJECT_FIELDS.get(expected, [])))
+                var numbers: Array = numbers_from(raw, OBJECT_FIELDS.get(expected, []))
+                if expected in [TYPE_VECTOR2I, TYPE_VECTOR3I, TYPE_VECTOR4I, TYPE_RECT2I]:
+                    var problem: String = unfit_integer(numbers, INT32_MIN, INT32_MAX)
+                    if not problem.is_empty():
+                        return {"error": problem}
+                var built: Variant = build_numeric_value(expected, numbers)
                 if built != null:
                     return {"value": built}
         TYPE_OBJECT:
@@ -294,15 +364,14 @@ static func convert_property_value(info: Dictionary, raw: Variant) -> Dictionary
                 return {"value": raw}
         TYPE_PACKED_BYTE_ARRAY, TYPE_PACKED_INT32_ARRAY, TYPE_PACKED_INT64_ARRAY, TYPE_PACKED_FLOAT32_ARRAY, TYPE_PACKED_FLOAT64_ARRAY, TYPE_PACKED_STRING_ARRAY, TYPE_PACKED_VECTOR2_ARRAY, TYPE_PACKED_VECTOR3_ARRAY, TYPE_PACKED_COLOR_ARRAY, TYPE_PACKED_VECTOR4_ARRAY:
             if raw is Array:
-                var packed: Variant = type_convert(raw, expected)
-                if typeof(packed) == expected:
-                    return {"value": packed}
+                return packed_array_from(expected, raw)
         _:
             if typeof(raw) == expected:
                 return {"value": raw}
 
-    # Anything else may be a Godot literal such as "Transform2D(...)".
-    if raw is String:
+    # Anything else may be a Godot literal such as "Transform2D(...)". An int has no other text
+    # than its digits: str_to_var reads 0 from "0x10".
+    if raw is String and expected != TYPE_INT:
         var parsed_text: Dictionary = parse_value_text(raw)
         if parsed_text.has("error"):
             return parsed_text
