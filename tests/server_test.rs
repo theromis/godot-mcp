@@ -1,6 +1,7 @@
 use godot_mcp::protocol::{JsonRpcResponse, ToolResult};
 use godot_mcp::tools::ToolManager;
-use serde_json::json;
+use godot_mcp::validation::whole_floats_to_integers;
+use serde_json::{Value, json};
 
 #[test]
 fn test_jsonrpc_success_response() {
@@ -111,6 +112,50 @@ fn every_schema_is_closed_to_undeclared_keys() {
             tool.name
         );
     }
+}
+
+/// The places of all integers in `schema`, each with a value that holds only that integer,
+/// written as the float 3.0.
+fn integers_as_floats(schema: &Value) -> Vec<(String, Value)> {
+    if schema["type"] == "integer" {
+        return vec![(String::new(), json!(3.0))];
+    }
+    let mut found: Vec<(String, Value)> = Vec::new();
+    for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+        found.extend(
+            integers_as_floats(property)
+                .into_iter()
+                .map(|(place, value)| (format!("/{name}{place}"), json!({ name: value }))),
+        );
+    }
+    if let Some(items) = schema.get("items") {
+        found.extend(
+            integers_as_floats(items)
+                .into_iter()
+                .map(|(place, value)| (format!("/0{place}"), json!([value]))),
+        );
+    }
+    found
+}
+
+/// Some clients write every number as a float. Each integer parameter of each tool reaches the
+/// tool as an integer all the same, so none reads it as missing.
+#[test]
+fn every_integer_parameter_takes_a_whole_float() {
+    let mut checked = 0;
+    for tool in ToolManager::list_tools() {
+        for (place, mut arguments) in integers_as_floats(&tool.input_schema) {
+            whole_floats_to_integers(&tool.input_schema, &mut arguments);
+            assert_eq!(
+                arguments.pointer(&place),
+                Some(&json!(3)),
+                "{} {place}",
+                tool.name
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 50, "only {checked} integers were found");
 }
 
 /// TL-1: ranges the tool documents are in its schema, and object parameters describe their fields.

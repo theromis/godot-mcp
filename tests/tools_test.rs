@@ -580,6 +580,26 @@ async fn a_script_made_from_a_header_is_validated_like_given_content() {
     assert!(shown.contains("not validated"), "{shown}");
 }
 
+/// Some clients write every number as a float: a limit given as 1.0 counts like 1.
+#[tokio::test]
+async fn a_limit_written_as_a_float_counts() {
+    let project = project_dir();
+    write_script(project.path(), "hang.gd", b"extends SceneTree\n");
+    let engine = tempfile::tempdir().expect("engine dir");
+    let cwd = tempfile::tempdir().expect("working dir");
+    let result = checked_manager(cwd.path(), common::sleeping_godot(engine.path()))
+        .call_tool(
+            "godot_run_script",
+            json!({"script": "hang.gd", "project_path": project.path(), "timeout_seconds": 1.0}),
+        )
+        .await;
+    assert!(
+        text(&result).contains("Timed out after 1s"),
+        "{}",
+        text(&result)
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_argument_is_refused_with_its_name_and_the_accepted_ones() {
     let project = project_dir();

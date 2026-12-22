@@ -37,6 +37,44 @@ pub fn inexact_integer(value: &Value, at: &str) -> Option<(String, Number)> {
     }
 }
 
+/// The integer a float holds exactly, such as 3 for `3.0`.
+fn whole_float(value: &Value) -> Option<i64> {
+    let number = value.as_f64()?;
+    (value.is_f64() && number.fract() == 0.0 && number.abs() <= MAX_EXACT_INTEGER as f64)
+        .then_some(number as i64)
+}
+
+/// Turns each whole number that is written as a float (`3.0`) into an integer where `schema` asks
+/// for one, nested objects and arrays included: some clients write every number as a float, and
+/// a reader of integers would take such a number for a missing one.
+pub fn whole_floats_to_integers(schema: &Value, value: &mut Value) {
+    if schema.get("type").and_then(Value::as_str) == Some("integer") {
+        if let Some(whole) = whole_float(value) {
+            *value = Value::from(whole);
+        }
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (name, item) in map {
+                if let Some(property) = schema.get("properties").and_then(|all| all.get(name)) {
+                    whole_floats_to_integers(property, item);
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(schema) = schema.get("items") {
+                for item in items {
+                    whole_floats_to_integers(schema, item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Checks `arguments` against `schema`. An integer must be one: see [`whole_floats_to_integers`],
+/// which comes first.
 pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<(), String> {
     let empty = Map::new();
     let arguments = match arguments {
@@ -182,11 +220,7 @@ fn matches_type(value: &Value, expected: &str) -> bool {
         "object" => value.is_object(),
         "array" => value.is_array(),
         "number" => value.is_number(),
-        "integer" => {
-            value.is_i64()
-                || value.is_u64()
-                || value.as_f64().is_some_and(|number| number.fract() == 0.0)
-        }
+        "integer" => value.is_i64() || value.is_u64(),
         _ => true,
     }
 }
@@ -255,10 +289,52 @@ mod tests {
         let args =
             json!({"path": "x", "count": 3, "flag": true, "map": {}, "list": ["a"], "mode": "a"});
         assert_eq!(validate_arguments(&schema(), &args), Ok(()));
+    }
+
+    #[test]
+    fn a_whole_number_written_as_a_float_becomes_an_integer_where_one_is_asked_for() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer"},
+                "scale": {"type": "number"},
+                "any": {"type": ["integer", "string"]},
+                "free": {"type": "object"},
+                "size": {"type": "array", "items": {"type": "integer"}},
+                "steps": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"frames": {"type": "integer"}}
+                }}
+            }
+        });
+        let mut args = json!({
+            "count": 3.0, "scale": 3.0, "any": 3.0, "free": {"count": 3.0},
+            "size": [1.0, 2], "steps": [{"frames": -4.0}], "undeclared": 3.0
+        });
+        whole_floats_to_integers(&schema, &mut args);
         assert_eq!(
-            validate_arguments(&schema(), &json!({"path": "x", "count": 3.0})),
-            Ok(())
+            args,
+            json!({
+                "count": 3, "scale": 3.0, "any": 3.0, "free": {"count": 3.0},
+                "size": [1, 2], "steps": [{"frames": -4}], "undeclared": 3.0
+            })
         );
+    }
+
+    #[test]
+    fn a_float_that_is_not_an_exact_whole_number_is_no_integer() {
+        for number in [
+            2.5,
+            1e300,
+            9_007_199_254_740_992.0,
+            -9_007_199_254_740_992.0,
+        ] {
+            let mut args = json!({"path": "x", "count": number});
+            whole_floats_to_integers(&schema(), &mut args);
+            assert_eq!(args["count"], json!(number));
+            let refused = validate_arguments(&schema(), &args).expect_err("no integer");
+            assert!(refused.contains("must be an integer"), "{refused}");
+        }
     }
 
     #[test]

@@ -7,7 +7,9 @@ use crate::journal::EvidenceKind;
 use crate::lsp::LspHub;
 use crate::paths::{is_valid_identifier, res_display, resolve_in_project};
 use crate::protocol::{Tool, ToolAnnotations, ToolContent, ToolResult};
-use crate::validation::{MAX_EXACT_INTEGER, inexact_integer, validate_arguments};
+use crate::validation::{
+    MAX_EXACT_INTEGER, inexact_integer, validate_arguments, whole_floats_to_integers,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -153,13 +155,14 @@ impl ToolManager {
     }
 
     /// Dispatch tool calls to live bridge or CLI runner
-    pub async fn call_tool(self: Arc<Self>, name: &str, args: Value) -> ToolResult {
+    pub async fn call_tool(self: Arc<Self>, name: &str, mut args: Value) -> ToolResult {
         let Some((tool, module)) = registry().find(name) else {
             return ToolResult::error(
                 format!("Tool '{name}' is not recognized"),
                 &["Check tool name spelling against tools/list"],
             );
         };
+        whole_floats_to_integers(&tool.input_schema, &mut args);
         let refused = match validate_arguments(&tool.input_schema, &args) {
             Err(problem) => Some(ToolResult::error(
                 format!("Invalid arguments for {name}: {problem}"),
