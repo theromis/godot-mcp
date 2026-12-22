@@ -14,9 +14,9 @@
 //! never the parameters of each file.
 
 use super::{
-    IMAGES, Imported, check_importer, editor_has_project, exit_text, godot_failed, import_limit,
-    import_report, imported, modified, newer_than, readable, refusal, refusal_parts, slashes,
-    wants_reimport,
+    IMAGES, Imported, PLUGIN_IMPORTER, Restore, check_importer, editor_has_project, exit_text,
+    former_settings, godot_failed, import_limit, import_report, imported, importer_in, modified,
+    newer_than, readable, refusal, refusal_parts, replaced_importer, slashes, wants_reimport,
 };
 use crate::paths::{res_display, resolve_in_project, skipped_by_godot};
 use crate::protocol::ToolResult;
@@ -278,19 +278,9 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 
 /// The importer a `.import` file names in its `[remap]` section.
 fn sidecar_importer(sidecar: &Path) -> String {
-    let Ok(text) = std::fs::read_to_string(sidecar) else {
-        return String::new();
-    };
-    let mut in_remap = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_remap = line == "[remap]";
-        } else if in_remap && let Some(value) = line.strip_prefix("importer=") {
-            return value.trim().trim_matches('"').to_string();
-        }
-    }
-    String::new()
+    std::fs::read_to_string(sidecar)
+        .map(|text| importer_in(&text).to_string())
+        .unwrap_or_default()
 }
 
 /// What happened to one file.
@@ -474,6 +464,14 @@ pub(super) async fn set_many(
     }
 
     let files: Vec<Imported> = std::mem::take(&mut found.files).into_values().collect();
+    let former = match files
+        .iter()
+        .map(former_settings)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(former) => former,
+        Err(result) => return result,
+    };
     let wants_reimport = wants_reimport(args);
     let run = Run {
         tools,
@@ -484,7 +482,8 @@ pub(super) async fn set_many(
         importer: importer.as_deref(),
         wants_reimport,
     };
-    let done = if editor_has_project(tools, project).await {
+    let through_editor = editor_has_project(tools, project).await;
+    let done = if through_editor {
         run.through_editor(&files).await
     } else {
         run.headless(&files).await
@@ -496,18 +495,14 @@ pub(super) async fn set_many(
 
     // After the reimport: an importer Godot does not have for a file, and options it dropped.
     let mut ignored: BTreeSet<String> = BTreeSet::new();
-    for outcome in &mut outcomes {
+    let mut replaced: Vec<(usize, String)> = Vec::new();
+    for (index, outcome) in outcomes.iter().enumerate() {
         let Some(after) = afters.get(&outcome.res) else {
             continue;
         };
-        if let Some(name) = &importer {
-            let used = after.get("importer").and_then(Value::as_str).unwrap_or("");
-            if used != name {
-                outcome.answer = Err(format!(
-                    "Godot has no {name} importer for this file, so the reimport imported it with {used}"
-                ));
-                continue;
-            }
+        if let Some(used) = replaced_importer(&target_importer, after) {
+            replaced.push((index, used.to_string()));
+            continue;
         }
         if let Some(Value::Object(stored)) = after.get("params") {
             ignored.extend(
@@ -516,6 +511,25 @@ pub(super) async fn set_many(
                     .filter(|key| !stored.contains_key(*key))
                     .cloned(),
             );
+        }
+    }
+    if !replaced.is_empty() {
+        let restore = Restore {
+            tools,
+            args,
+            project,
+            through_editor,
+            missing: &target_importer,
+        };
+        let own: Vec<(&Imported, &[u8])> = replaced
+            .iter()
+            .map(|(index, _)| (&files[*index], former[*index].as_slice()))
+            .collect();
+        let kept = restore.run(&own).await;
+        for ((index, used), kept) in replaced.iter().zip(kept) {
+            outcomes[*index].answer = Err(format!(
+                "Godot has no {target_importer} importer for this file, so the reimport imported it with {used}; {kept}"
+            ));
         }
     }
 
@@ -611,9 +625,16 @@ pub(super) async fn set_many(
     if !failures.is_empty() && changed_paths.is_empty() && unchanged == 0 {
         return ToolResult::error(
             format!("No matched file could be changed\n\nDetails:\n{text}"),
-            &[
-                "Read the reason of each failure and fix it; godot_get_import_params shows a file's options and their types",
-            ],
+            if replaced.is_empty() {
+                &[
+                    "Read the reason of each failure and fix it; godot_get_import_params shows a file's options and their types",
+                ]
+            } else {
+                &[
+                    "Pass an importer Godot has for these files, or omit importer to keep their own",
+                    PLUGIN_IMPORTER,
+                ]
+            },
         );
     }
     ToolResult::text(text)

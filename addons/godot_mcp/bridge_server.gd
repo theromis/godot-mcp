@@ -2186,9 +2186,12 @@ func import_params(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> v
         fs.reimport_files(PackedStringArray([res_path]))
         reimported = true
     result["reimported"] = reimported
-    result["after"] = ImportOps.describe(import_file)
-    if reimported and importer_changed:
-        result["replaced_loaded"] = _replace_cached_import(res_path, str(result["after"].get("type", "")))
+    var after: Dictionary = ImportOps.describe(import_file)
+    result["after"] = after
+    # Godot takes the file type's default importer for a name it does not have. The server then puts
+    # the former settings back, so the loaded resource stays the one they make.
+    if reimported and importer_changed and after.get("importer", "") == result.get("importer", ""):
+        result["replaced_loaded"] = _replace_cached_import(res_path, str(after.get("type", "")))
     send_success(peer, cmd_id, result)
 
 ## Puts the newly imported resource of res_path in the resource cache when the cached one is of

@@ -7297,7 +7297,7 @@ async fn an_image_is_imported_as_a_texture_3d_through_the_editor() {
         ToolManager::new(BridgeClient::new(editor.port), CliRunner::new(godot))
             .with_working_dir(project.clone()),
     );
-    let result = tools
+    let result = Arc::clone(&tools)
         .call_tool(
             "godot_set_import_params",
             json!({"path": "res://strip.svg", "importer": "3d_texture",
@@ -7315,6 +7315,23 @@ async fn an_image_is_imported_as_a_texture_3d_through_the_editor() {
     let sidecar = std::fs::read_to_string(project.join("strip.svg.import")).expect("sidecar");
     assert!(sidecar.contains("importer=\"3d_texture\""), "{sidecar}");
     assert!(sidecar.contains(".ctex3d"), "{sidecar}");
+
+    for args in [
+        json!({"path": "res://strip.svg", "importer": "no_such_importer"}),
+        json!({"paths": ["res://strip.svg"], "importer": "no_such_importer"}),
+    ] {
+        let refused = Arc::clone(&tools)
+            .call_tool("godot_set_import_params", args.clone())
+            .await;
+        assert!(refused.is_error, "{args}: {}", tool_text(&refused));
+        let message = tool_text(&refused);
+        assert!(message.contains("were put back"), "{args}: {message}");
+        assert_eq!(
+            std::fs::read_to_string(project.join("strip.svg.import")).expect("sidecar"),
+            sidecar,
+            "{args}: the file keeps its importer and its options"
+        );
+    }
 }
 
 /// An editor whose addon lacks the shader commands, as one older than the server does: the

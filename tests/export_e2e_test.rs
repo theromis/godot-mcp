@@ -518,19 +518,21 @@ async fn an_image_is_imported_as_a_texture_3d_headless() {
     assert!(sidecar.contains("importer=\"3d_texture\""), "{sidecar}");
     assert!(sidecar.contains(".ctex3d"), "{sidecar}");
 
-    let fallback = call(
-        &tools,
-        "godot_set_import_params",
+    for args in [
         json!({"path": "res://strip.svg", "importer": "no_such_importer"}),
-        root,
-    )
-    .await;
-    assert!(fallback.is_error, "{}", text(&fallback));
-    assert!(
-        text(&fallback).contains("imported it with"),
-        "{}",
-        text(&fallback)
-    );
+        json!({"paths": ["res://strip.svg"], "importer": "no_such_importer"}),
+    ] {
+        let fallback = call(&tools, "godot_set_import_params", args.clone(), root).await;
+        assert!(fallback.is_error, "{args}: {}", text(&fallback));
+        let message = text(&fallback);
+        assert!(message.contains("imported it with"), "{args}: {message}");
+        assert!(message.contains("were put back"), "{args}: {message}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("strip.svg.import")).expect("sidecar"),
+            sidecar,
+            "{args}: the file keeps its importer and its options"
+        );
+    }
 }
 
 /// A 64×16 strip of four 16×16 slices.

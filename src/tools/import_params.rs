@@ -11,7 +11,9 @@
 //! The importer itself can change too, as the Import dock's "Import As" does: a PNG strip becomes a
 //! Texture3D with the `3d_texture` importer. Godot replaces an importer name it does not have
 //! with the file type's default one, so the name is checked against the built-in importers of
-//! the file type first, and the importer the reimport used is checked after.
+//! the file type first, and the importer the reimport used is checked after. Which importers the
+//! project's plugins add is not known before the reimport, and by then Godot has written default
+//! options over the file's own: the former sidecar is put back and imported again.
 //!
 //! Several files at once (`paths`, or a folder or a pattern as `path`) are handled in `batch`:
 //! the same change on every matched file, one reimport, and a compact answer.
@@ -223,8 +225,13 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
         },
     };
     let wants_reimport = wants_reimport(args);
+    let former = match former_settings(&file) {
+        Ok(former) => former,
+        Err(result) => return result,
+    };
 
-    let mut report = if editor_has_project(tools, &project).await {
+    let through_editor = editor_has_project(tools, &project).await;
+    let mut report = if through_editor {
         let mut command = json!({
             "action": "set", "path": file.res, "params": params, "reimport": wants_reimport
         });
@@ -324,26 +331,31 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
         report["copy_from"] = json!(other.res);
     }
     report["type"] = report["after"].get("type").cloned().unwrap_or(Value::Null);
-    // Godot imports with the file type's default importer when it has no importer by that name.
-    if let Some(name) = &importer {
-        let used = report["after"].get("importer").and_then(Value::as_str);
-        if report["reimported"] == json!(true) && used.is_some_and(|used| used != name) {
-            let used = used.unwrap_or_default();
-            return ToolResult::error(
-                format!(
-                    "Godot has no {name} importer for {}, so the reimport imported it with {used}\n\nDetails:\n{}",
-                    file.res,
-                    serde_json::to_string_pretty(&report).unwrap_or_default()
+    if report["reimported"] == json!(true)
+        && let Some(stored) = str_arg(&report, "importer")
+        && let Some(used) = replaced_importer(stored, &report["after"])
+    {
+        let restore = Restore {
+            tools,
+            args,
+            project: &project,
+            through_editor,
+            missing: stored,
+        };
+        let kept = restore.run(&[(&file, &former)]).await.concat();
+        return ToolResult::error(
+            format!(
+                "Godot has no {stored} importer for {}, so the reimport imported it with {used}; {kept}",
+                file.res
+            ),
+            &[
+                &format!(
+                    "Pass an importer Godot has for this file: {}",
+                    offered(&file.source)
                 ),
-                &[
-                    &format!(
-                        "Pass an importer Godot has for this file: {}",
-                        offered(&file.source)
-                    ),
-                    "An importer from an editor plugin works only while that plugin is enabled in the project",
-                ],
-            );
-        }
+                PLUGIN_IMPORTER,
+            ],
+        );
     }
     // A reimport rewrites the sidecar with the importer's own options only.
     let ignored: Vec<String> = match report["after"].get("params") {
@@ -370,6 +382,131 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
         });
     }
     ToolResult::text(serde_json::to_string_pretty(&report).unwrap_or_default())
+}
+
+const PLUGIN_IMPORTER: &str =
+    "An importer from an editor plugin works only while that plugin is enabled in the project";
+
+/// The importer Godot used instead of `stored`, the one the sidecar named before the reimport:
+/// for a name it does not have, Godot takes the file type's default importer. A sidecar without a
+/// name leaves the choice to Godot.
+fn replaced_importer<'a>(stored: &str, after: &'a Value) -> Option<&'a str> {
+    str_arg(after, "importer").filter(|used| !stored.is_empty() && *used != stored)
+}
+
+/// The file's `.import` as it is before the change.
+fn former_settings(file: &Imported) -> Result<Vec<u8>, ToolResult> {
+    std::fs::read(&file.sidecar).map_err(|error| {
+        ToolResult::error(
+            format!(
+                "Could not read {}.import: {error}; nothing was changed",
+                file.res
+            ),
+            &["Check that the .import file is readable, then call again"],
+        )
+    })
+}
+
+/// The importer the text of a `.import` file names, or "".
+fn importer_in(sidecar: &str) -> &str {
+    let mut in_remap = false;
+    for line in sidecar.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_remap = line == "[remap]";
+        } else if in_remap && let Some(value) = line.strip_prefix("importer=") {
+            return value.trim().trim_matches('"');
+        }
+    }
+    ""
+}
+
+/// Puts former `.import` files back after Godot replaced the importer `missing` and wrote that
+/// other importer's default options over the files' own.
+struct Restore<'a> {
+    tools: &'a ToolManager,
+    args: &'a Value,
+    project: &'a Path,
+    through_editor: bool,
+    missing: &'a str,
+}
+
+impl Restore<'_> {
+    /// Writes every former sidecar back and imports the files again. Answers what became of each
+    /// file's settings, as the end of a sentence.
+    async fn run(&self, files: &[(&Imported, &[u8])]) -> Vec<String> {
+        let mut again = Vec::new();
+        let written: Vec<Option<String>> = files
+            .iter()
+            .map(|(file, former)| {
+                let replaced = modified(&file.sidecar);
+                if let Err(error) = std::fs::write(&file.sidecar, former) {
+                    return Some(format!(
+                        "its former settings could not be written back to {}.import: {error}",
+                        file.res
+                    ));
+                }
+                if let Some(replaced) = replaced {
+                    newer_than(&file.sidecar, replaced);
+                }
+                // Importing would only replace the settings once more.
+                if importer_in(&String::from_utf8_lossy(former)) == self.missing {
+                    return Some(format!(
+                        "its former settings were put back, but they name the {} importer too: the next import replaces them unless the editor plugin that has this importer is enabled first",
+                        self.missing
+                    ));
+                }
+                again.push(*file);
+                None
+            })
+            .collect();
+        let imported = if again.is_empty() {
+            Ok(())
+        } else {
+            self.import(&again).await
+        };
+        let rest = match imported {
+            Ok(()) => "its former settings were put back and it was imported again".to_string(),
+            Err(problem) => format!(
+                "its former settings were put back, but importing it again failed: {problem}; run godot_resave_resources"
+            ),
+        };
+        written
+            .into_iter()
+            .map(|note| note.unwrap_or_else(|| rest.clone()))
+            .collect()
+    }
+
+    async fn import(&self, files: &[&Imported]) -> Result<(), String> {
+        let limit = import_limit(self.args);
+        if self.through_editor {
+            let paths: Vec<&str> = files.iter().map(|file| file.res.as_str()).collect();
+            let bridge = self.tools.bridge.clone().with_timeout(limit);
+            let answer = bridge
+                .send_command("resave_resources", json!({"paths": paths}))
+                .await
+                .map_err(|error| error.to_string())?;
+            return match answer.get("timed_out") {
+                Some(Value::Bool(true)) => Err("the editor did not finish in time".into()),
+                _ => Ok(()),
+            };
+        }
+        let alone = self.tools.gates.exclusive(self.project).await;
+        let run = self
+            .tools
+            .cli
+            .import_project_within(self.project, limit)
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(alone);
+        if run.timed_out {
+            Err(format!("it did not finish within {}s", limit.as_secs()))
+        } else if run.exit_code != Some(0) {
+            Err(format!("exit code {}", exit_text(run.exit_code)))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 fn nothing_to_change() -> ToolResult {
@@ -682,6 +819,19 @@ mod tests {
         ] {
             assert!(check_importer(bad, png).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_replaced_importer_is_one_the_sidecar_did_not_name() {
+        let after = json!({"importer": "texture"});
+        assert_eq!(replaced_importer("nope", &after), Some("texture"));
+        assert_eq!(replaced_importer("texture", &after), None);
+        assert_eq!(replaced_importer("", &after), None, "Godot chooses");
+        assert_eq!(replaced_importer("nope", &json!({"error": "x"})), None);
+
+        assert_eq!(importer_in("[remap]\n\nimporter=\"keep\"\n"), "keep");
+        assert_eq!(importer_in("[remap]\r\n\r\nimporter=\"wav\"\r\n"), "wav");
+        assert_eq!(importer_in("[params]\n\nimporter=\"wav\"\n"), "");
     }
 
     #[test]

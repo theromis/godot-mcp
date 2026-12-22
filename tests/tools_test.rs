@@ -8034,6 +8034,301 @@ async fn an_importer_change_goes_to_the_editor_that_has_the_project() {
     assert_eq!(sent["params"]["importer"], "3d_texture");
 }
 
+/// Import settings of a file's own, unlike the defaults of its importer.
+const OWN_SIDECAR: &str = "[remap]\n\nimporter=\"texture\"\ntype=\"CompressedTexture2D\"\n\n[params]\n\ncompress/mode=2\ncompress/high_quality=true\n";
+
+/// What Godot writes when it has no importer by the stored name: the default importer of the
+/// file type with its default options.
+const DEFAULT_SIDECAR: &str = "[remap]\n\nimporter=\"texture\"\ntype=\"CompressedTexture2D\"\n\n[params]\n\ncompress/mode=0\n";
+
+/// A fake editor of `project` that has no importer called `nope`: importing a file that names it
+/// writes `DEFAULT_SIDECAR`, and any other import leaves the sidecar alone.
+async fn editor_without_the_nope_importer(project: &Path) -> common::MockBridge {
+    use common::{MockBridge, Reply};
+    let root = project.to_path_buf();
+    let dir = project.to_string_lossy().replace('\\', "/");
+    MockBridge::start(move |command| {
+        let params = &command["params"];
+        let sidecar = |res: &Value| {
+            let relative = res.as_str().unwrap_or_default().replace("res://", "");
+            root.join(format!("{relative}.import"))
+        };
+        let importer = |res: &Value| {
+            let text = std::fs::read_to_string(sidecar(res)).expect("sidecar");
+            let nope = text.contains("importer=\"nope\"");
+            if nope { "nope" } else { "texture" }
+        };
+        let import = |res: &Value| {
+            if importer(res) == "nope" {
+                std::fs::write(sidecar(res), DEFAULT_SIDECAR).expect("default settings");
+            }
+        };
+        match command["type"].as_str() {
+            Some("get_project_info") => Reply::Ok(json!({"project_dir": dir})),
+            Some("import_params") if params["action"] == "get" => {
+                Reply::Ok(json!({"importer": importer(&params["path"]), "params": {}, "types": {}}))
+            }
+            Some("import_params") => {
+                let path = &params["path"];
+                let previous = importer(path);
+                let wanted = params["importer"].as_str().unwrap_or(previous);
+                std::fs::write(sidecar(path), format!("[remap]\n\nimporter=\"{wanted}\"\n"))
+                    .expect("changed settings");
+                if params["reimport"] != false {
+                    import(path);
+                }
+                Reply::Ok(json!({
+                    "importer": wanted,
+                    "previous_importer": previous,
+                    "importer_changed": wanted != previous,
+                    "changed": ["compress/mode"],
+                    "new_options": [],
+                    "copied": 0,
+                    "reimported": params["reimport"] != false,
+                    "after": {"importer": importer(path), "params": {}}
+                }))
+            }
+            Some("resave_resources") => {
+                for path in params["paths"].as_array().expect("paths") {
+                    import(path);
+                }
+                Reply::Ok(json!({"reimported": params["paths"]}))
+            }
+            _ => Reply::Ok(json!({})),
+        }
+    })
+    .await
+}
+
+fn manager_of(bridge: &common::MockBridge) -> Arc<ToolManager> {
+    Arc::new(ToolManager::new(
+        BridgeClient::new(bridge.port),
+        CliRunner::new(PathBuf::from("unused-godot")),
+    ))
+}
+
+#[tokio::test]
+async fn an_importer_the_editor_does_not_have_leaves_the_file_as_it_was() {
+    let project = project_with_texture();
+    let sidecar = project.path().join("sky.png.import");
+    std::fs::write(&sidecar, OWN_SIDECAR).expect("own settings");
+    let bridge = editor_without_the_nope_importer(project.path()).await;
+    let result = manager_of(&bridge)
+        .call_tool(
+            "godot_set_import_params",
+            json!({"path": "res://sky.png", "importer": "nope"}),
+        )
+        .await;
+    assert!(result.is_error, "{}", text(&result));
+    let message = text(&result);
+    assert!(message.contains("no nope importer"), "{message}");
+    assert!(message.contains("were put back"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(&sidecar).expect("sidecar"),
+        OWN_SIDECAR
+    );
+    let imports: Vec<Value> = bridge
+        .received()
+        .into_iter()
+        .filter(|command| command["type"] == "resave_resources")
+        .collect();
+    assert_eq!(imports.len(), 1, "imported again with the former settings");
+    assert_eq!(imports[0]["params"]["paths"], json!(["res://sky.png"]));
+}
+
+#[tokio::test]
+async fn an_importer_the_editor_does_not_have_leaves_a_batch_as_it_was() {
+    let project = project_with_textures();
+    let art = project.path().join("art");
+    std::fs::write(art.join("b.png.import"), OWN_SIDECAR).expect("own settings");
+    let former = std::fs::read_to_string(art.join("a.png.import")).expect("a");
+    let bridge = editor_without_the_nope_importer(project.path()).await;
+    let result = manager_of(&bridge)
+        .call_tool(
+            "godot_set_import_params",
+            json!({"paths": ["res://art/a.png", "res://art/b.png"], "importer": "nope"}),
+        )
+        .await;
+    assert!(result.is_error, "{}", text(&result));
+    let message = text(&result);
+    assert!(message.contains("no nope importer"), "{message}");
+    assert!(message.contains("were put back"), "{message}");
+    for (file, settings) in [
+        ("a.png.import", former.as_str()),
+        ("b.png.import", OWN_SIDECAR),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(art.join(file)).expect("sidecar"),
+            settings,
+            "{file}"
+        );
+    }
+    let imports: Vec<Value> = bridge
+        .received()
+        .into_iter()
+        .filter(|command| command["type"] == "resave_resources")
+        .collect();
+    assert_eq!(imports.len(), 2, "one import for all, then one back");
+    assert_eq!(
+        imports[1]["params"]["paths"],
+        json!(["res://art/a.png", "res://art/b.png"])
+    );
+}
+
+/// The file's own importer is missing, such as that of a disabled plugin: every import replaces
+/// its settings, so they are put back and not imported again.
+#[tokio::test]
+async fn settings_of_a_missing_importer_survive_a_change_of_their_options() {
+    let project = project_with_texture();
+    let sidecar = project.path().join("sky.png.import");
+    let own = "[remap]\n\nimporter=\"nope\"\n\n[params]\n\nscale=3\n";
+    for args in [
+        json!({"path": "res://sky.png", "params": {"scale": 4}}),
+        json!({"path": "res://sky.png", "params": {"scale": 4}, "importer": "nope"}),
+        json!({"paths": ["res://sky.png"], "params": {"scale": 4}}),
+    ] {
+        std::fs::write(&sidecar, own).expect("own settings");
+        let bridge = editor_without_the_nope_importer(project.path()).await;
+        let result = manager_of(&bridge)
+            .call_tool("godot_set_import_params", args.clone())
+            .await;
+        assert!(result.is_error, "{args}: {}", text(&result));
+        let message = text(&result);
+        assert!(message.contains("no nope importer"), "{args}: {message}");
+        assert!(message.contains("plugin"), "{args}: {message}");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).expect("sidecar"),
+            own,
+            "{args}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settings_that_could_not_be_imported_again_are_reported() {
+    use common::{MockBridge, Reply};
+    let project = project_with_texture();
+    let sidecar = project.path().join("sky.png.import");
+    std::fs::write(&sidecar, OWN_SIDECAR).expect("own settings");
+    let dir = project.path().to_string_lossy().replace('\\', "/");
+    let file = sidecar.clone();
+    let bridge = MockBridge::start(move |command| match command["type"].as_str() {
+        Some("get_project_info") => Reply::Ok(json!({"project_dir": dir})),
+        Some("import_params") => {
+            std::fs::write(&file, DEFAULT_SIDECAR).expect("default settings");
+            Reply::Ok(json!({
+                "importer": "nope", "previous_importer": "texture", "importer_changed": true,
+                "changed": [], "new_options": [], "copied": 0, "reimported": true,
+                "after": {"importer": "texture", "params": {"compress/mode": 0}}
+            }))
+        }
+        Some("resave_resources") => Reply::Err("A resource import is already in progress".into()),
+        _ => Reply::Ok(json!({})),
+    })
+    .await;
+    let result = manager_of(&bridge)
+        .call_tool(
+            "godot_set_import_params",
+            json!({"path": "res://sky.png", "importer": "nope"}),
+        )
+        .await;
+    assert!(result.is_error, "{}", text(&result));
+    let message = text(&result);
+    assert!(message.contains("already in progress"), "{message}");
+    assert!(message.contains("godot_resave_resources"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(&sidecar).expect("sidecar"),
+        OWN_SIDECAR,
+        "the settings are back even though the import has to be repeated"
+    );
+}
+
+/// A stand-in engine without an importer called `nope`: a change stores it in every sidecar, and
+/// `--import` replaces a sidecar that names it with the default settings.
+#[cfg(unix)]
+fn engine_without_the_nope_importer(
+    dir: &Path,
+    sidecars: &[PathBuf],
+    set_answer: &str,
+    get_answer: &str,
+) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let calls = dir.join("calls.txt");
+    let path = dir.join("engine_without_nope.sh");
+    std::fs::write(dir.join("default.import"), DEFAULT_SIDECAR).expect("default settings");
+    let files: Vec<String> = sidecars
+        .iter()
+        .map(|file| format!("'{}'", file.display()))
+        .collect();
+    let files = files.join(" ");
+    let default = dir.join("default.import");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nwhile [ $# -gt 0 ]; do [ \"$1\" = --path ] && dir=\"$2\"; [ \"$1\" = --import ] && import=1; shift; done\nif [ \"$import\" = 1 ]; then\n  for file in {files}; do grep -q nope \"$file\" && cat '{}' > \"$file\"; done\n  exit 0\nfi\ncase \"$(cat \"$dir/request.json\" 2>/dev/null)\" in\n  *'\"action\":\"get'*) echo 'GODOT_MCP_IMPORT={get_answer}' ;;\n  *'\"action\":\"set'*) for file in {files}; do echo 'importer=\"nope\"' > \"$file\"; done; echo 'GODOT_MCP_IMPORT={set_answer}' ;;\nesac\n",
+            calls.display(),
+            default.display()
+        ),
+    )
+    .expect("write engine");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod engine");
+    (path, calls)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_importer_a_headless_godot_does_not_have_leaves_the_files_as_they_were() {
+    let set = r#"{"importer":"nope","previous_importer":"texture","importer_changed":true,"changed":[],"new_options":[],"copied":0}"#;
+    let get = r#"{"importer":"texture","params":{"compress/mode":0},"types":{}}"#;
+    for (args, set_answer, get_answer) in [
+        (
+            json!({"path": "res://sky.png", "importer": "nope"}),
+            set.to_string(),
+            get.to_string(),
+        ),
+        (
+            json!({"paths": ["res://sky.png"], "importer": "nope"}),
+            format!(r#"{{"results":[{set}]}}"#),
+            format!(r#"{{"results":[{get}]}}"#),
+        ),
+    ] {
+        let project = project_with_texture();
+        let sidecar = project.path().join("sky.png.import");
+        std::fs::write(&sidecar, OWN_SIDECAR).expect("own settings");
+        let engine = tempfile::tempdir().expect("engine dir");
+        let (godot, calls) = engine_without_the_nope_importer(
+            engine.path(),
+            std::slice::from_ref(&sidecar),
+            &set_answer,
+            &get_answer,
+        );
+        let cwd = tempfile::tempdir().expect("working dir");
+        let mut args = args;
+        args["project_path"] = json!(project.path());
+        let result = manager_in(cwd.path(), godot)
+            .call_tool("godot_set_import_params", args.clone())
+            .await;
+        assert!(result.is_error, "{args}: {}", text(&result));
+        let message = text(&result);
+        assert!(message.contains("no nope importer"), "{args}: {message}");
+        assert!(message.contains("were put back"), "{args}: {message}");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).expect("sidecar"),
+            OWN_SIDECAR,
+            "{args}"
+        );
+        let calls = std::fs::read_to_string(&calls).expect("calls");
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.ends_with("--import"))
+                .count(),
+            2,
+            "imported again with the former settings: {calls}"
+        );
+    }
+}
+
 /// A project with three imported textures under res://art and an imported sound.
 fn project_with_textures() -> tempfile::TempDir {
     let project = project_dir();
