@@ -78,6 +78,9 @@ const PROGRESS_LINE_CHARS: usize = 500;
 /// How long to keep reading after the process tree was killed. A grandchild that
 /// survived the kill must not hold the tool open.
 const READER_DRAIN: Duration = Duration::from_secs(2);
+/// How long the system's kill command may take before the answer goes out without it.
+#[cfg(windows)]
+const KILL_WAIT: Duration = Duration::from_secs(10);
 /// After a `SCRIPT ERROR`, this much silence means the main loop is idle and the
 /// process is not going to quit on its own. A script error in `_init` leaves Godot running.
 const SCRIPT_ERROR_IDLE: Duration = Duration::from_millis(1500);
@@ -1407,7 +1410,7 @@ impl CliRunner {
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                kill_process_tree(pid);
+                kill_process_tree(pid).await;
                 let _ = child.start_kill();
                 let _ = timeout(Duration::from_secs(2), child.wait()).await;
                 timed_out = true;
@@ -1420,7 +1423,7 @@ impl CliRunner {
                     break;
                 }
                 Ok(Err(err)) => {
-                    kill_process_tree(pid);
+                    kill_process_tree(pid).await;
                     let _ = child.start_kill();
                     wait_error = Some(err);
                     timed_out = true;
@@ -1453,7 +1456,7 @@ impl CliRunner {
                     {
                         continue;
                     }
-                    kill_process_tree(pid);
+                    kill_process_tree(pid).await;
                     let _ = child.start_kill();
                     let _ = timeout(Duration::from_secs(2), child.wait()).await;
                     stopped_idle = true;
@@ -1891,13 +1894,13 @@ impl CliRunner {
         let (status, timed_out) = match timeout(limit, child.wait()).await {
             Ok(Ok(status)) => (Some(status), false),
             Ok(Err(err)) => {
-                kill_process_tree(pid);
+                kill_process_tree(pid).await;
                 return Err(McpError::Process(format!(
                     "failed to wait for Godot: {err}"
                 )));
             }
             Err(_elapsed) => {
-                kill_process_tree(pid);
+                kill_process_tree(pid).await;
                 let _ = child.start_kill();
                 let _ = timeout(Duration::from_secs(2), child.wait()).await;
                 (None, true)
@@ -2483,16 +2486,15 @@ fn child_group(pid: u32) -> Option<libc::pid_t> {
 
 /// Kills a child started in its own process group, with everything it started. `None` (a child
 /// already reaped) does nothing.
-fn kill_process_tree(pid: Option<u32>) {
+async fn kill_process_tree(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };
     #[cfg(unix)]
     {
         // The child is its own process group (`process_group(0)`), so the whole group is
-        // signalled: a grandchild left alive would keep the stdout pipe open. The signal is
-        // sent directly rather than through the `kill` program, which would block an executor
-        // thread while it runs. Windows uses taskkill /T below.
+        // signalled: a grandchild left alive would keep the stdout pipe open. Windows uses
+        // taskkill /T below.
         let Some(group) = child_group(pid) else {
             return;
         };
@@ -2507,9 +2509,17 @@ fn kill_process_tree(pid: Option<u32>) {
         if pid == 0 {
             return;
         }
-        let _ = std::process::Command::new("taskkill")
+        // taskkill says what it killed: with the server's own streams that text would land
+        // between the protocol frames.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let killed = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
+        let _ = timeout(KILL_WAIT, killed).await;
     }
 }
 
@@ -2672,8 +2682,8 @@ SCRIPT ERROR: Assertion failed: boom\n\
     /// A timed-out script's process group is killed as a whole, grandchildren included, so none
     /// keeps the output pipe open.
     #[cfg(unix)]
-    #[test]
-    fn killing_a_process_tree_ends_its_grandchildren() {
+    #[tokio::test]
+    async fn killing_a_process_tree_ends_its_grandchildren() {
         use std::io::BufRead;
         use std::os::unix::process::CommandExt;
         use std::time::{Duration, Instant};
@@ -2691,7 +2701,7 @@ SCRIPT ERROR: Assertion failed: boom\n\
         let grandchild: u32 = first.trim().parse().expect("pid");
         assert!(crate::util::process_runs(grandchild));
 
-        super::kill_process_tree(Some(child.id()));
+        super::kill_process_tree(Some(child.id())).await;
         let _ = child.wait();
         let deadline = Instant::now() + Duration::from_secs(5);
         while crate::util::process_runs(grandchild) && Instant::now() < deadline {
@@ -2707,13 +2717,13 @@ SCRIPT ERROR: Assertion failed: boom\n\
     /// and 1 (as `-1`) every process of the user. Checked on the id mapping, since a call that
     /// did signal them would end the test run or the whole session.
     #[cfg(unix)]
-    #[test]
-    fn only_a_childs_own_group_is_signalled() {
+    #[tokio::test]
+    async fn only_a_childs_own_group_is_signalled() {
         assert_eq!(super::child_group(0), None);
         assert_eq!(super::child_group(1), None);
         assert_eq!(super::child_group(u32::MAX), None);
         assert_eq!(super::child_group(4242), Some(4242));
-        super::kill_process_tree(None);
+        super::kill_process_tree(None).await;
     }
 
     #[cfg(unix)]

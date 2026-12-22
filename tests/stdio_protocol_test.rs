@@ -306,6 +306,35 @@ async fn cli_fallback_keeps_stdout_clean() {
     assert_eq!(frames, 1, "only the ping response may appear on stdout");
 }
 
+/// A script that runs out of time is killed with everything it started. What the system's own
+/// kill command prints (`taskkill` on Windows) must not reach the protocol channel.
+#[tokio::test]
+async fn killing_a_script_that_ran_out_of_time_keeps_stdout_clean() {
+    let project = project_dir();
+    std::fs::write(project.path().join("slow.gd"), "extends SceneTree\n").expect("script");
+    let godot = common::sleeping_godot(project.path());
+    let mut session = Session::start(free_port(), &godot).await;
+
+    // `Session::recv` panics on any line that is not JSON.
+    let reply = session
+        .call_tool(
+            "godot_run_script",
+            json!({"script": "slow.gd", "timeout_seconds": 1, "project_path": project.path()}),
+            Duration::from_secs(20),
+        )
+        .await;
+    assert!(is_tool_error(&reply), "{reply}");
+    assert!(tool_text(&reply).contains("timed_out"), "{reply}");
+    session
+        .send(&json!({"jsonrpc":"2.0","id":901,"method":"ping"}))
+        .await;
+    let mut frames = 0;
+    while session.recv(Duration::from_millis(500)).await.is_some() {
+        frames += 1;
+    }
+    assert_eq!(frames, 1, "only the ping response may appear on stdout");
+}
+
 #[tokio::test]
 async fn bridge_commands_carry_the_shared_token() {
     let bridge = MockBridge::start(|_| Reply::Ok(json!({}))).await;
