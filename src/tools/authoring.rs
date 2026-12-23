@@ -156,16 +156,21 @@ fn create_project(args: &Value) -> ToolResult {
         "config_version=5\n\n[application]\nconfig/name={}\n\n[rendering]\nrenderer/rendering_method=\"gl_compatibility\"\nrenderer/rendering_method.mobile=\"gl_compatibility\"\n",
         godot_string(name)
     );
+    let outer = directory
+        .ancestors()
+        .skip(1)
+        .find(|folder| folder.join("project.godot").is_file());
     match create_new_file(&target, &body) {
-        Ok(()) => ToolResult::text(
-            json!({
-                "project_path": shown_path(&directory),
-                "created": "res://project.godot",
-                "name": name,
-                "next_step": "The project has no main scene, so it cannot be run yet: create a scene with godot_create_scene, then set application/run/main_scene to it with godot_set_project_setting (or name a scene in godot_run_project).",
-            })
-            .to_string(),
-        ),
+        Ok(()) => ToolResult::json(&crate::util::without_nulls(json!({
+            "project_path": shown_path(&directory),
+            "created": "res://project.godot",
+            "name": name,
+            "next_step": "The project has no main scene, so it cannot be run yet: create a scene with godot_create_scene, then set application/run/main_scene to it with godot_set_project_setting (or name a scene in godot_run_project).",
+            "warning": outer.map(|outer| format!(
+                "This folder is inside the project '{}': Godot skips a folder that has its own project.godot, so that project no longer sees the files in it.",
+                shown_path(outer)
+            )),
+        }))),
         Err(error) => ToolResult::error(
             format!("Cannot create project.godot (existing projects are never replaced): {error}"),
             recovery,
@@ -884,6 +889,41 @@ fn changed_number(value: &Value) -> Option<ToolResult> {
     ))
 }
 
+/// The refusal of a window size below what the engine allows in its Project Settings: neither the
+/// editor's bridge nor project.godot itself checks the range, and the game then opens without the
+/// window that was meant.
+fn window_size_too_small(key: &str, change: &SettingChange<'_>) -> Option<ToolResult> {
+    // A feature override such as viewport_width.mobile has the range of its base.
+    let base = key.split_once('.').map_or(key, |(base, _)| base);
+    let (least, meaning) = match base {
+        "display/window/size/viewport_width" | "display/window/size/viewport_height" => {
+            (1, "a size in pixels")
+        }
+        "display/window/size/window_width_override"
+        | "display/window/size/window_height_override" => {
+            (0, "a size in pixels, or 0 for the viewport's size")
+        }
+        _ => return None,
+    };
+    let number: f64 = match change {
+        SettingChange::Value(value) => match value.as_str() {
+            Some(text) => text.trim().parse().ok(),
+            None => value.as_f64(),
+        },
+        SettingChange::Text(text) => text.trim().parse().ok(),
+        SettingChange::Remove => None,
+    }?;
+    (number < f64::from(least)).then(|| {
+        ToolResult::error(
+            format!("{key} must be at least {least}, not {number}: it is {meaning}"),
+            &[
+                "Pass the size in pixels, such as 1280",
+                "Or pass remove: true to go back to the engine's default",
+            ],
+        )
+    })
+}
+
 /// The parameters for the editor. An integer JSON would change goes as `value_text`, which Godot
 /// reads digit by digit.
 fn setting_params(args: &Value) -> Value {
@@ -915,6 +955,10 @@ async fn set_setting(tools: &ToolManager, args: &Value) -> ToolResult {
     };
     if let SettingChange::Value(value) = &change
         && let Some(refused) = changed_number(value)
+    {
+        return refused;
+    }
+    if let Some(refused) = str_arg(args, "key").and_then(|key| window_size_too_small(key, &change))
     {
         return refused;
     }

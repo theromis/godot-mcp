@@ -12492,3 +12492,81 @@ async fn run_script_leaves_empty_fields_out() {
     assert!(empty.is_empty(), "{empty:?}: {body}");
     assert!(body["exit_code"].is_number(), "{body}");
 }
+
+/// A window without a size cannot be opened, so such a value is refused before anything is asked
+/// or written, with an editor as without one.
+#[tokio::test]
+async fn a_window_size_below_the_engines_minimum_is_refused() {
+    let project = project_dir();
+    let file = project.path().join("project.godot");
+    let before = std::fs::read_to_string(&file).expect("project.godot");
+    let opened = project.path().to_string_lossy().into_owned();
+    let bridge = common::MockBridge::start(move |command| {
+        common::Reply::Ok(match command["type"].as_str() {
+            Some("get_project_info") => json!({"project_dir": opened}),
+            _ => json!({"value": 0}),
+        })
+    })
+    .await;
+    let alone = manager_in(project.path(), "unused".into());
+    for manager in [&alone, &editor_manager(&bridge)] {
+        for change in [
+            json!({"key": "display/window/size/viewport_width", "value": -5}),
+            json!({"key": "display/window/size/viewport_height", "value": 0}),
+            json!({"key": "display/window/size/viewport_width.mobile", "value": "-5"}),
+            json!({"key": "display/window/size/window_width_override", "value": -1.0}),
+            json!({"key": "display/window/size/window_height_override", "value_text": " -1 "}),
+        ] {
+            let answer = Arc::clone(manager)
+                .call_tool("godot_set_project_setting", change.clone())
+                .await;
+            assert!(answer.is_error, "{change}: {}", text(&answer));
+            assert!(text(&answer).contains("at least"), "{}", text(&answer));
+        }
+    }
+    assert!(
+        bridge
+            .received()
+            .iter()
+            .all(|command| command["type"] != "set_project_setting"),
+        "{:?}",
+        bridge.received()
+    );
+    assert_eq!(std::fs::read_to_string(&file).expect("unchanged"), before);
+    // 0 turns an override off.
+    let off = Arc::clone(&editor_manager(&bridge))
+        .call_tool(
+            "godot_set_project_setting",
+            json!({"key": "display/window/size/window_width_override", "value": 0}),
+        )
+        .await;
+    assert!(!off.is_error, "{}", text(&off));
+}
+
+/// Godot skips a folder that has its own project.godot, so a project made inside another one
+/// disappears from it.
+#[tokio::test]
+async fn a_project_made_inside_another_one_is_reported() {
+    let outer = project_dir();
+    let inner = outer.path().join("tools/inner");
+    let answer = script_answer(
+        &call(
+            "godot_create_project",
+            json!({"project_path": inner, "name": "Inner"}),
+        )
+        .await,
+    );
+    let warning = answer["warning"].as_str().unwrap_or_default();
+    let shown = godot_mcp::paths::shown_path(&outer.path().canonicalize().expect("outer"));
+    assert!(warning.contains(&shown), "{answer}");
+
+    let apart = tempfile::tempdir().expect("dir");
+    let answer = script_answer(
+        &call(
+            "godot_create_project",
+            json!({"project_path": apart.path().join("own"), "name": "Own"}),
+        )
+        .await,
+    );
+    assert!(answer.get("warning").is_none(), "{answer}");
+}
