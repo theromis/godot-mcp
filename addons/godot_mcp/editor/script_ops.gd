@@ -4,6 +4,7 @@ extends RefCounted
 ## overwrites typing the person has not saved. Loaded by path from bridge_server.gd.
 ## Every function returns a Dictionary: {"error": message} or the answer of the command.
 
+const RELOAD_ON_SAVE: String = "text_editor/behavior/files/auto_reload_and_parse_scripts_on_save"
 const MAX_BYTES: int = 1048576
 ## 64-bit FNV-1a offset basis (0xcbf29ce484222325) written as the signed value GDScript holds.
 const FNV_OFFSET: int = -3750763034362895579
@@ -139,12 +140,19 @@ func edit(res_path: String, old_text: String, new_text: String, version: String)
         return {"error": "Could not save %s (%s). The edit was undone." % [res_path, error_string(save_error)]}
     base.tag_saved_version()
     EditorInterface.get_resource_filesystem().update_file(res_path)
-    script.reload(true)
+    # Reloading a @tool script runs its static code in the editor, so it must not happen twice.
+    if not _reloads_on_save():
+        script.reload(true)
     var answer: Dictionary = {"path": res_path, "replaced": 1, "version": label(base.text), "source": "editor"}
     if had_bom:
         # Godot saves a script without the mark; say so instead of leaving the person to find out.
         answer["bom_removed"] = not _file_starts_with_bom(res_path)
     return answer
+
+## Whether the editor itself reloads a script when it is saved (on by default).
+func _reloads_on_save() -> bool:
+    var settings: EditorSettings = EditorInterface.get_editor_settings()
+    return settings.has_setting(RELOAD_ON_SAVE) and bool(settings.get_setting(RELOAD_ON_SAVE))
 
 ## Why an edit must not go ahead given the editor's state for the file, or "".
 func _editor_problem(res_path: String, file_lf: String, pair: Dictionary) -> String:

@@ -8346,3 +8346,75 @@ async fn a_signal_is_not_connected_to_a_method_that_cannot_take_its_arguments() 
         "{loose}"
     );
 }
+
+/// `__test_reload_on_save` turns the editor's own reload of saved scripts on or off, and
+/// `__test_answer` asks a node of the edited scene that runs the script.
+const TOOL_SCRIPT_HOOK: &str = r#"        "__test_reload_on_save":
+            EditorInterface.get_editor_settings().set_setting("text_editor/behavior/files/auto_reload_and_parse_scripts_on_save", bool(params["on"]))
+            # What the settings window does when it closes.
+            EditorInterface.get_base_control().get_tree().root.propagate_notification(EditorSettings.NOTIFICATION_EDITOR_SETTINGS_CHANGED)
+            send_success(peer, cmd_id, {})
+        "__test_answer":
+            send_success(peer, cmd_id, {"answer": EditorInterface.get_edited_scene_root().get_node("Tool").call("answer")})
+        "ping":
+"#;
+
+/// Loading a `@tool` script runs its static code in the editor; an edit loads it once, whether
+/// the editor reloads what it saves or not, and running copies get the new code.
+#[tokio::test]
+#[ignore = "needs a Godot editor"]
+async fn an_edited_tool_script_runs_once() {
+    let script = |value: u32| {
+        format!(
+            "@tool\nextends Node\n\nstatic func _static_init() -> void:\n\tvar file := FileAccess.open(\"res://runs.txt\", FileAccess.READ_WRITE)\n\tfile.seek_end()\n\tfile.store_line(\"ran {value}\")\n\nfunc answer() -> int:\n\treturn {value}\n"
+        )
+    };
+    let first = script(1);
+    let editor = start_editor_with(
+        Some(TOOL_SCRIPT_HOOK),
+        "",
+        &[
+            ("runs.txt", ""),
+            ("tool.gd", first.as_str()),
+            (
+                "tooled.tscn",
+                "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://tool.gd\" id=\"1\"]\n\n[node name=\"Root\" type=\"Node\"]\n\n[node name=\"Tool\" type=\"Node\" parent=\".\"]\nscript = ExtResource(\"1\")\n",
+            ),
+        ],
+        "",
+    )
+    .await;
+    let bridge = &editor.bridge;
+    let send = |name: &'static str, params: Value| async move {
+        bridge
+            .send_command(name, params)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+    };
+    send("open_scene", json!({"scene_path": "res://tooled.tscn"})).await;
+    for (on, from, to) in [(true, 1, 2), (false, 2, 3)] {
+        send("__test_reload_on_save", json!({"on": on})).await;
+        sleep(Duration::from_millis(500)).await;
+        std::fs::write(editor.project.join("runs.txt"), "").expect("empty the list");
+        for part in ["ran", "return"] {
+            send(
+                "edit_script",
+                json!({"script_path": "res://tool.gd",
+                       "old_text": format!("{part} {from}"), "new_text": format!("{part} {to}")}),
+            )
+            .await;
+        }
+        sleep(Duration::from_millis(1500)).await;
+        let runs = std::fs::read_to_string(editor.project.join("runs.txt")).expect("runs");
+        assert_eq!(
+            runs.lines().count(),
+            2,
+            "reload on save {on}, two edits: {runs:?}"
+        );
+        assert_eq!(
+            send("__test_answer", json!({})).await["answer"],
+            to,
+            "reload on save {on}"
+        );
+    }
+}
