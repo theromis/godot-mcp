@@ -1,13 +1,15 @@
 //! Minimal JSON-RPC client for the GDScript language server inside a Godot editor.
 //!
 //! Prefers an editor already listening on `GODOT_MCP_LSP_PORT` (default 6005) when that editor
-//! has the same project open. Otherwise starts one private headless editor with `--lsp-port` and
-//! stops it when the hub is dropped. A private editor never learns about scripts written after
-//! it started, so it is started again when the project's scripts change.
+//! has the same project open. Otherwise starts one private headless editor with `--lsp-port`,
+//! which ends with the hub and with this server, however the server ends ([`TiedChild`]). A
+//! private editor never learns about scripts written after it started, so it is started again
+//! when the project's scripts change.
 
 use crate::error::{McpError, Result};
 use crate::lsp::framing::{MessageReader, encode_message};
 use crate::paths::{same_directory, skipped_by_godot};
+use crate::tied_child::TiedChild;
 use crate::util::lock;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -19,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -50,7 +52,8 @@ impl ClientInner {
 
 struct Live {
     client: Arc<ClientInner>,
-    child: Option<Child>,
+    /// The private editor, which ends when this is dropped; `None` for an editor's server.
+    child: Option<TiedChild>,
     root: PathBuf,
     /// The project's scripts when the private editor started; `None` for an editor's server.
     scripts: Option<ScriptStamp>,
@@ -67,14 +70,6 @@ enum LiveState {
     Missing,
 }
 
-impl Drop for Live {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-        }
-    }
-}
-
 pub struct LspHub {
     godot: PathBuf,
     /// Port an editor's language server may already be using. A private editor, when one is
@@ -86,7 +81,7 @@ pub struct LspHub {
     starting: tokio::sync::Mutex<()>,
 }
 
-type StartResult = Result<(Arc<ClientInner>, Option<Child>)>;
+type StartResult = Result<(Arc<ClientInner>, Option<TiedChild>)>;
 
 impl LspHub {
     pub fn new(godot: PathBuf) -> Self {
@@ -482,7 +477,7 @@ async fn connect_or_start(
     project: &Path,
     external_ok: bool,
     port: u16,
-) -> Result<(Arc<ClientInner>, Option<Child>)> {
+) -> StartResult {
     if external_ok && let Ok(client) = connect_client(port, project).await {
         return Ok((client, None));
     }
@@ -495,8 +490,7 @@ async fn connect_or_start(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let private_port = listener.local_addr()?.port();
     drop(listener);
-    let child = private_editor_command(godot, project, private_port)
-        .spawn()
+    let child = TiedChild::spawn(&mut private_editor_command(godot, project, private_port))
         .map_err(|err| {
             McpError::Process(format!(
                 "failed to start a headless editor for the language server: {err}"
@@ -531,10 +525,7 @@ fn private_editor_command(godot: &Path, project: &Path, lsp_port: u16) -> Comman
         .env("GODOT_MCP_NO_BRIDGE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
+        .stderr(Stdio::null());
     command
 }
 
@@ -966,11 +957,7 @@ mod tests {
         move |_root, _external_ok| {
             Box::pin(async move {
                 started.fetch_add(1, Ordering::SeqCst);
-                let child = Command::new("sleep")
-                    .arg("30")
-                    .kill_on_drop(true)
-                    .spawn()
-                    .unwrap();
+                let child = TiedChild::spawn(Command::new("sleep").arg("30")).unwrap();
                 Ok((client, Some(child)))
             })
         }
