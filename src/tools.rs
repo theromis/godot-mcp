@@ -340,6 +340,10 @@ impl ToolManager {
             Err(result) => return result,
         };
 
+        if let Some(open) = self.open_editor_of(&path).await {
+            return ToolResult::text(open);
+        }
+
         let launched = self.cli.launch_editor(&path).await.and_then(|child| {
             let pid = crate::cli_runner::process_id(&child, "Godot Editor")?;
             self.editors.add(pid, path.clone(), child);
@@ -1186,7 +1190,7 @@ fn build_catalog(feedback_mode: FeedbackMode) -> Vec<(Module, Vec<Tool>)> {
         ).read_only(),
         tool(
             "godot_launch_editor",
-            "Launches the Godot Editor for a project. Without project_path, opens the project the server was started in (its working directory or a parent, or the only subfolder with project.godot).",
+            "Launches the Godot Editor for a project, or answers that it is already open: a second editor on one project would overwrite the first one's files. Without project_path, opens the project the server was started in (its working directory or a parent, or the only subfolder with project.godot).",
             json!({
                 "project_path": {
                     "type": "string",

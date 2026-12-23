@@ -6738,6 +6738,16 @@ async fn close_editor_quits_the_editor_and_its_process_exits() {
         .as_u64()
         .expect("a process id");
     let tools = tools_for(&editor);
+    let again = std::sync::Arc::clone(&tools)
+        .call_tool(
+            "godot_launch_editor",
+            json!({"project_path": editor.project}),
+        )
+        .await;
+    let shown = result_text(&again);
+    assert!(!again.is_error, "{shown}");
+    assert!(shown.contains("already open"), "{shown}");
+    assert!(shown.contains(&pid.to_string()), "{shown}");
 
     // This test is the editor's parent, so it reaps the process; until then the editor would
     // stay a zombie that still looks alive to the server.
@@ -7435,7 +7445,7 @@ async fn a_pattern_changes_import_params_of_many_files_through_the_editor() {
             "the editor reimported {file}: {sidecar}"
         );
     }
-    let again = Arc::clone(&tools)
+    let again = std::sync::Arc::clone(&tools)
         .call_tool("godot_set_import_params", args)
         .await;
     let again: Value = serde_json::from_str(&tool_text(&again)).expect("JSON report");

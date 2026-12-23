@@ -997,6 +997,77 @@ async fn launch_editor_uses_the_project_in_a_child_of_the_working_directory() {
 }
 
 #[tokio::test]
+async fn launch_editor_does_not_open_a_second_editor_on_a_connected_project() {
+    let project = project_dir();
+    let elsewhere = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let (godot, record) = common::recording_godot(engine.path());
+    let dir = project.path().to_string_lossy().replace('\\', "/");
+    let bridge = common::MockBridge::start(move |command| match command["type"].as_str() {
+        Some("get_project_info") => common::Reply::Ok(json!({"project_dir": dir, "pid": 4242})),
+        other => common::Reply::Err(format!("unexpected {other:?}")),
+    })
+    .await;
+    let manager = Arc::new(ToolManager::new(
+        BridgeClient::new(bridge.port),
+        CliRunner::new(godot),
+    ));
+
+    let open = manager
+        .clone()
+        .call_tool(
+            "godot_launch_editor",
+            json!({"project_path": project.path()}),
+        )
+        .await;
+    assert!(!open.is_error, "{}", text(&open));
+    assert!(text(&open).contains("already open"), "{}", text(&open));
+    assert!(text(&open).contains("4242"), "{}", text(&open));
+
+    // An editor with another project does not stand in the way.
+    let other = manager
+        .call_tool(
+            "godot_launch_editor",
+            json!({"project_path": elsewhere.path()}),
+        )
+        .await;
+    assert!(
+        text(&other).contains("launched successfully"),
+        "{}",
+        text(&other)
+    );
+    let started = common::wait_for_file(&record).await;
+    let name = |dir: &Path| dir.file_name().map(|n| n.to_string_lossy().into_owned());
+    assert!(
+        started.contains(&name(elsewhere.path()).unwrap_or_default()),
+        "{started}"
+    );
+}
+
+#[tokio::test]
+async fn launch_editor_does_not_start_a_second_editor_while_the_first_one_starts() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let manager = manager_in(project.path(), common::sleeping_godot(engine.path()));
+
+    let first = manager
+        .clone()
+        .call_tool("godot_launch_editor", json!({}))
+        .await;
+    assert!(!first.is_error, "{}", text(&first));
+    let pid = launched_pid(&first);
+
+    let second = manager.call_tool("godot_launch_editor", json!({})).await;
+    assert!(!second.is_error, "{}", text(&second));
+    assert!(text(&second).contains("already open"), "{}", text(&second));
+    assert!(
+        text(&second).contains(&pid.to_string()),
+        "{}",
+        text(&second)
+    );
+}
+
+#[tokio::test]
 async fn launch_editor_without_any_project_asks_for_project_path() {
     let result = call("godot_launch_editor", json!({})).await;
     assert!(result.is_error);
@@ -6778,7 +6849,6 @@ fn process_runs(pid: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-#[cfg(unix)]
 fn launched_pid(result: &ToolResult) -> u32 {
     let shown = text(result);
     shown

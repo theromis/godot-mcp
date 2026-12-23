@@ -122,6 +122,38 @@ impl ToolManager {
         }
     }
 
+    /// Says which editor already has `project` open, or `None` when this server knows of none: it
+    /// sees the editor its bridge reaches and those it launched itself.
+    pub(super) async fn open_editor_of(&self, project: &Path) -> Option<String> {
+        let connected = self
+            .bridge
+            .send_command("get_project_info", json!({}))
+            .await
+            .ok()
+            .filter(|info| {
+                info.get("project_dir")
+                    .and_then(Value::as_str)
+                    .is_some_and(|dir| same_directory(project, Path::new(dir)))
+            });
+        let shown = project.display();
+        if let Some(info) = connected {
+            // Addons older than this answer do not send their process id.
+            let pid = info
+                .get("pid")
+                .and_then(Value::as_u64)
+                .map(|pid| format!(" (PID: {pid})"))
+                .unwrap_or_default();
+            return Some(format!(
+                "'{shown}' is already open in the Godot editor{pid} and connected to this server, so no second editor was started."
+            ));
+        }
+        self.editors.running_for(project).map(|pid| {
+            format!(
+                "'{shown}' is already open in the Godot editor this server launched (PID: {pid}), so no second editor was started. That editor is not connected yet: it may still be starting, or its Godot MCP Bridge plugin is not enabled. godot_close_editor closes it."
+            )
+        })
+    }
+
     pub(super) async fn handle_close_editor(&self, args: Value) -> ToolResult {
         let discard = args
             .get("discard")

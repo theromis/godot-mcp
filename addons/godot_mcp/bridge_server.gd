@@ -790,6 +790,7 @@ func get_project_info(peer: WebSocketPeer, cmd_id: String) -> void:
         "main_scene": main_scene,
         "features": ProjectSettings.get_setting("application/config/features", []),
         "project_dir": ProjectSettings.globalize_path("res://").trim_suffix("/"),
+        "pid": OS.get_process_id(),
         "addon_version": _addon_version,
         "addon_build": _addon_build,
     })
