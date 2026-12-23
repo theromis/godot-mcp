@@ -168,8 +168,15 @@ impl DebugCtl {
 
     pub async fn resume(&self) -> Result<()> {
         let stop = self.require_stopped()?;
-        self.session
-            .send("continue", Vec::new(), Some(stop.thread))?;
+        let thread = stop.thread;
+        // The stop is over once the game is told to go on, not when its answer arrives: a pause
+        // asked in between would take the old stop for its own. Forgotten before sending, so a
+        // new stop that comes at once is kept.
+        lock(&self.state).stop = None;
+        if let Err(error) = self.session.send("continue", Vec::new(), Some(thread)) {
+            lock(&self.state).stop = Some(stop);
+            return Err(error);
+        }
         Ok(())
     }
 

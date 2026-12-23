@@ -11149,3 +11149,54 @@ async fn the_game_refuses_a_number_that_does_not_fit() {
     let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
     assert!(!stopped.is_error, "{}", text_of(&stopped));
 }
+
+/// The game leaves a stop a moment after the call that lets it go has answered. What is asked in
+/// that moment is about the game that runs, not about the stop it just left.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_resumed_game_is_not_reported_as_still_stopped() {
+    let _ = IGNORE;
+    let project = project();
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({"project_path": project.path(), "mode": "process", "headless": true}),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+    let control = |action: &'static str| {
+        let (tools, run_id) = (tools.clone(), run_id.clone());
+        async move {
+            let answer = call(
+                &tools,
+                "godot_debug_control",
+                json!({"run_id": run_id, "action": action}),
+            )
+            .await;
+            assert!(!answer.is_error, "{action}: {}", text_of(&answer));
+        }
+    };
+    let stopped = || {
+        let (tools, run_id) = (tools.clone(), run_id.clone());
+        async move {
+            let state = call(&tools, "godot_debug_state", json!({"run_id": run_id})).await;
+            json_of(&state)["stopped"].clone()
+        }
+    };
+    let tree = call(&tools, "godot_game_tree", json!({"run_id": run_id})).await;
+    assert!(!tree.is_error, "{}", text_of(&tree));
+    for round in 0..5 {
+        control("pause").await;
+        control("resume").await;
+        assert_eq!(stopped().await, false, "round {round}: right after resume");
+        // The next pause waits for a stop of its own.
+        control("pause").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(stopped().await, true, "round {round}: paused again");
+        control("resume").await;
+    }
+    let ended = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!ended.is_error, "{}", text_of(&ended));
+}
