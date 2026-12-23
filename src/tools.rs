@@ -1324,7 +1324,7 @@ fn build_catalog(feedback_mode: FeedbackMode) -> Vec<(Module, Vec<Tool>)> {
         ).additive(),
         tool(
             "godot_remove_node",
-            "Removes a node from the active scene (undoable). Refuses the scene root and a node an instanced scene brings (Godot cannot save that deletion): hide it with godot_set_node_properties or remove it in its own scene.",
+            "Removes a node from the active scene (undoable). Refuses the scene root and a node an instanced or inherited scene brings (Godot cannot save that deletion): hide it with godot_set_node_properties or remove it in its own scene.",
             json!({
                 "node_path": {
                     "type": "string",
@@ -1351,7 +1351,7 @@ fn build_catalog(feedback_mode: FeedbackMode) -> Vec<(Module, Vec<Tool>)> {
         ).read_only(),
         tool(
             "godot_set_node_properties",
-            "Sets node properties in the active scene in one undo action, all or nothing. Values convert to the property's type: arrays or {x, y} for vectors and colors, '#rrggbb' or names for colors, res:// paths for resources, Godot literals ('Vector2(1, 2)'). A node reference (@export var target: Node3D) takes a path relative to the edited node to a node of its type ('../King', '..' for the parent, null clears). 'metadata/<name>' (name an identifier) keeps an existing entry's type, else takes the JSON value's type; not null. ':' steps through a resource built into this scene (material_override:shader_parameter/glow_amount); a shared one (a .tres, another scene's) is refused: use godot_set_resource_properties. script and private segments after ':' are refused. An unknown property, an unconvertible value or one that reads back differently (a clamping setter, an audio bus missing from the layout) rejects the call. applied lists the values as read back. A node in a non-editable instance is refused unless make_editable.",
+            "Sets node properties in the active scene in one undo action, all or nothing. Values convert to the property's type: arrays or {x, y} for vectors and colors, '#rrggbb' or names for colors, res:// paths for resources, Godot literals ('Vector2(1, 2)'). A node reference (@export var target: Node3D) takes a path relative to the edited node to a node of its type ('../King', '..' for the parent, null clears). 'metadata/<name>' (name an identifier) keeps an existing entry's type, else takes the JSON value's type; not null. ':' steps through a resource built into this scene (material_override:shader_parameter/glow_amount); a shared one (a .tres, another scene's) is refused: use godot_set_resource_properties. script and private segments after ':' are refused. name renames the node: NodePath values and animation tracks of the scene that lead to it follow (updated_paths; stale_paths lists those another file holds), '$Name' in scripts does not, and node_path answers the new path. An unknown property, an unconvertible value or one that reads back differently (a clamping setter, an audio bus missing from the layout) rejects the call. applied lists the values as read back. A node in a non-editable instance is refused unless make_editable.",
             json!({
                 "node_path": {
                     "type": "string",

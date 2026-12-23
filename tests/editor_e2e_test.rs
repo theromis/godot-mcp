@@ -7788,3 +7788,271 @@ async fn a_property_that_would_drop_a_node_from_the_saved_scene_is_refused() {
         "{saved}"
     );
 }
+/// A scene whose nodes lead to `Player` in every way a scene can store: a `NodePath` property, one
+/// in an array, a dictionary, a resource built into the scene and a script's default, an exported
+/// node, a unique name, and animation tracks (its own and those of a shared library).
+const RENAME_SCENE: &str = r#"[gd_scene format=3]
+
+[ext_resource type="Script" path="res://holder.gd" id="1"]
+[ext_resource type="Script" path="res://holder_data.gd" id="2"]
+[ext_resource type="PackedScene" path="res://enemy.tscn" id="3"]
+[ext_resource type="AnimationLibrary" path="res://shared.tres" id="4"]
+
+[sub_resource type="Resource" id="data"]
+script = ExtResource("2")
+path = NodePath("../Player/Gun")
+
+[sub_resource type="Animation" id="hop"]
+tracks/0/type = "value"
+tracks/0/imported = false
+tracks/0/enabled = true
+tracks/0/path = NodePath("Player/Gun:position")
+tracks/0/interp = 1
+tracks/0/loop_wrap = true
+tracks/0/keys = {
+"times": PackedFloat32Array(0),
+"transitions": PackedFloat32Array(1),
+"update": 0,
+"values": [Vector2(0, 0)]
+}
+
+[sub_resource type="AnimationLibrary" id="own"]
+_data = {
+&"hop": SubResource("hop")
+}
+
+[node name="Level" type="Node2D"]
+
+[node name="Player" type="Node2D" parent="."]
+unique_name_in_owner = true
+
+[node name="Gun" type="Node2D" parent="Player"]
+
+[node name="Hero" type="Node2D" parent="."]
+
+[node name="Follow" type="RemoteTransform2D" parent="."]
+remote_path = NodePath("../Player/Gun")
+
+[node name="Holder" type="Node2D" parent="." node_paths=PackedStringArray("target_node")]
+script = ExtResource("1")
+paths = Array[NodePath]([NodePath("../Player"), NodePath("../Follow"), NodePath("%Player/Gun:position")])
+by_name = {
+"gun": NodePath("../Player/Gun"),
+"self": NodePath(".")
+}
+target_node = NodePath("../Player")
+data = SubResource("data")
+
+[node name="Anims" type="AnimationPlayer" parent="."]
+libraries = {
+&"": SubResource("own"),
+&"shared": ExtResource("4")
+}
+
+[node name="Enemy" parent="." instance=ExtResource("3")]
+"#;
+
+const RENAME_FILES: &[(&str, &str)] = &[
+    ("rename.tscn", RENAME_SCENE),
+    (
+        "holder.gd",
+        "extends Node2D\n\n@export var by_default: NodePath = ^\"../Player\"\n@export var paths: Array[NodePath] = []\n@export var by_name: Dictionary = {}\n@export var target_node: Node2D\n@export var note: String = \"../Player\"\n@export var data: Resource\n",
+    ),
+    (
+        "holder_data.gd",
+        "extends Resource\n\n@export var path: NodePath\n",
+    ),
+    (
+        "enemy.tscn",
+        "[gd_scene format=3]\n\n[node name=\"Enemy\" type=\"Node2D\"]\n\n[node name=\"Muzzle\" type=\"Node2D\" parent=\".\"]\n\n[node name=\"Aim\" type=\"RemoteTransform2D\" parent=\".\"]\nremote_path = NodePath(\"../../Player\")\n",
+    ),
+    (
+        "shared.tres",
+        "[gd_resource type=\"AnimationLibrary\" format=3]\n\n[sub_resource type=\"Animation\" id=\"run\"]\ntracks/0/type = \"value\"\ntracks/0/imported = false\ntracks/0/enabled = true\ntracks/0/path = NodePath(\"Player:position\")\ntracks/0/interp = 1\ntracks/0/loop_wrap = true\ntracks/0/keys = {\n\"times\": PackedFloat32Array(0),\n\"transitions\": PackedFloat32Array(1),\n\"update\": 0,\n\"values\": [Vector2(0, 0)]\n}\n\n[resource]\n_data = {\n&\"run\": SubResource(\"run\")\n}\n",
+    ),
+    (
+        "child.tscn",
+        "[gd_scene format=3]\n\n[ext_resource type=\"PackedScene\" path=\"res://enemy.tscn\" id=\"1\"]\n\n[node name=\"Enemy\" instance=ExtResource(\"1\")]\n\n[node name=\"Own\" type=\"Node2D\" parent=\".\"]\n",
+    ),
+];
+
+/// Renaming a node through its `name` updates every path of the scene that leads to it, as the
+/// Scene dock does, answers the path the node has now, names the paths it cannot change, and one
+/// undo puts all of it back.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn renaming_a_node_updates_the_paths_that_lead_to_it() {
+    let editor = start_editor_with(Some(UNDO_HOOK), "", RENAME_FILES, "").await;
+    let bridge = &editor.bridge;
+    let call = |command: &'static str, params: Value| async move {
+        bridge.send_command(command, params).await
+    };
+    let saved = || std::fs::read_to_string(editor.project.join("rename.tscn")).expect("scene");
+    call("open_scene", json!({"scene_path": "res://rename.tscn"}))
+        .await
+        .expect("open");
+    // Twice: the first save gives the library a uid, the second writes that uid into the scene.
+    for _ in 0..2 {
+        call("save_scene", json!({}))
+            .await
+            .expect("save as Godot writes it");
+    }
+    let shared = std::fs::read_to_string(editor.project.join("shared.tres")).expect("library");
+    let before = saved();
+    assert_eq!(before.matches("Player/Gun\")").count(), 3, "{before}");
+
+    // `Hero` is taken, so Godot picks another name; the answer and the paths have that one.
+    let renamed = call(
+        "set_node_properties",
+        json!({"node_path": "Player", "properties": {"name": "Hero", "visible": false}}),
+    )
+    .await
+    .expect("rename");
+    assert_eq!(renamed["node_path"], "Hero2", "{renamed}");
+    assert_eq!(renamed["applied"]["name"], "&\"Hero2\"", "{renamed}");
+    let updated = renamed["updated_paths"].to_string();
+    for place in [
+        "Follow",
+        "remote_path",
+        "by_default",
+        "paths",
+        "by_name",
+        "data:path",
+        "Anims",
+        "hop",
+    ] {
+        assert!(updated.contains(place), "{place}: {renamed}");
+    }
+    assert!(
+        !updated.contains("target_node") && !updated.contains("note"),
+        "{renamed}"
+    );
+    // A library other scenes share and a path inside an instance are left, and named.
+    let stale = renamed["stale_paths"].to_string();
+    for place in ["res://shared.tres", "Enemy/Aim", "res://enemy.tscn"] {
+        assert!(stale.contains(place), "{place}: {renamed}");
+    }
+
+    call("save_scene", json!({})).await.expect("save renamed");
+    let after = saved();
+    for expected in [
+        "remote_path = NodePath(\"../Hero2/Gun\")",
+        "by_default = NodePath(\"../Hero2\")",
+        "[NodePath(\"../Hero2\"), NodePath(\"../Follow\"), NodePath(\"%Hero2/Gun:position\")]",
+        "\"gun\": NodePath(\"../Hero2/Gun\")",
+        "target_node = NodePath(\"../Hero2\")",
+        "\npath = NodePath(\"../Hero2/Gun\")",
+        "tracks/0/path = NodePath(\"Hero2/Gun:position\")",
+    ] {
+        assert!(after.contains(expected), "{expected}\n{after}");
+    }
+    assert!(
+        !after.replace("AnimationPlayer", "").contains("Player"),
+        "{after}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(editor.project.join("shared.tres")).expect("library"),
+        shared,
+        "a shared library changed"
+    );
+
+    call("__test_undo", json!({})).await.expect("undo");
+    call("save_scene", json!({})).await.expect("save undone");
+    assert_eq!(
+        saved(),
+        before,
+        "one undo puts the name and every path back"
+    );
+
+    // A node below another one: only its own part of a path changes.
+    let nested = call(
+        "set_node_properties",
+        json!({"node_path": "Player/Gun", "properties": {"name": "Cannon"}}),
+    )
+    .await
+    .expect("rename the gun");
+    assert_eq!(nested["node_path"], "Player/Cannon", "{nested}");
+    let follow = call(
+        "get_node_properties",
+        json!({"node_path": "Follow", "properties": ["remote_path"]}),
+    )
+    .await
+    .expect("follow");
+    assert_eq!(
+        follow["properties"]["remote_path"]["value"], "NodePath(\"../Player/Cannon\")",
+        "{follow}"
+    );
+    // Nothing leads to this node by name, and the root keeps its path.
+    let root = call(
+        "set_node_properties",
+        json!({"node_path": ".", "properties": {"name": "Stage"}}),
+    )
+    .await
+    .expect("rename the root");
+    assert_eq!(root["node_path"], ".", "{root}");
+    assert!(root.get("updated_paths").is_none(), "{root}");
+    // Another property does not rename and answers the path it was given.
+    let moved = call(
+        "set_node_properties",
+        json!({"node_path": "Hero", "properties": {"position": [1, 2]}}),
+    )
+    .await
+    .expect("move");
+    assert_eq!(moved["node_path"], "Hero", "{moved}");
+}
+
+/// Godot does not save another name for a node that an instance or the inherited scene brings: the
+/// rename is lost, or the node comes back next to a copy. Removing an inherited node is undone by
+/// the next load the same way.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_node_another_scene_brings_keeps_its_name() {
+    let editor = start_editor_with(None, "", RENAME_FILES, "").await;
+    let bridge = &editor.bridge;
+    let call = |command: &'static str, params: Value| async move {
+        bridge.send_command(command, params).await
+    };
+    let rename = |path: &'static str, name: &'static str| json!({"node_path": path, "properties": {"name": name, "visible": false}, "make_editable": true});
+    call("open_scene", json!({"scene_path": "res://rename.tscn"}))
+        .await
+        .expect("open");
+    expect_error(
+        call("set_node_properties", rename("Enemy/Muzzle", "Barrel")).await,
+        "res://enemy.tscn",
+    );
+    expect_error(
+        call("set_node_properties", rename("Hero", " ")).await,
+        "must not be empty",
+    );
+    let hero = call(
+        "get_node_properties",
+        json!({"node_path": "Hero", "properties": ["visible"]}),
+    )
+    .await
+    .expect("hero");
+    assert_eq!(hero["properties"]["visible"]["value"], "true", "{hero}");
+    // The instance itself belongs to this scene.
+    let instance = call("set_node_properties", rename("Enemy", "Boss"))
+        .await
+        .expect("rename the instance");
+    assert_eq!(instance["node_path"], "Boss", "{instance}");
+
+    call("open_scene", json!({"scene_path": "res://child.tscn"}))
+        .await
+        .expect("open the inherited scene");
+    expect_error(
+        call("set_node_properties", rename("Muzzle", "Barrel")).await,
+        "res://enemy.tscn",
+    );
+    expect_error(
+        call("remove_node", json!({"node_path": "Muzzle"})).await,
+        "res://enemy.tscn",
+    );
+    let own = call("set_node_properties", rename("Own", "Mine"))
+        .await
+        .expect("rename a node of the inheriting scene");
+    assert_eq!(own["node_path"], "Mine", "{own}");
+    call("remove_node", json!({"node_path": "Mine"}))
+        .await
+        .expect("remove a node of the inheriting scene");
+}

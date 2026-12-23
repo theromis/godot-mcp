@@ -55,6 +55,7 @@ const RtLive: GDScript = preload("res://addons/godot_mcp/runtime/ops/rt_live.gd"
 ## Value conversion and resource file changes, shared with the server's headless runner.
 const PropertyValues: GDScript = preload("res://addons/godot_mcp/core/property_values.gd")
 const SHADER_OPS_PATH: String = "res://addons/godot_mcp/editor/shader_ops.gd"
+const NodeRename: GDScript = preload("res://addons/godot_mcp/editor/node_rename.gd")
 const MAX_CAPTURE_DIMENSION: int = 1568
 const MIN_CAPTURE_SIZE: int = 16
 
@@ -137,6 +138,8 @@ var verbose: bool = false
 var _script_ops_instance: RefCounted = null
 var _file_ops_instance: RefCounted = null
 var _shader_ops_instance: RefCounted = null
+## The nodes the base scenes of an inherited scene bring; see _inherited_nodes.
+var _inherited: Dictionary = {}
 ## scene res:// path -> hash of the file bytes last loaded or saved by this bridge.
 ## Compared by content, not mtime, so an edit in the same second is still detected.
 var _scene_sync_hash: Dictionary = {}
@@ -678,6 +681,38 @@ func editable_instances_or_error(peer: WebSocketPeer, cmd_id: String, root: Node
         + "Pass make_editable: true to turn on Editable Children for it (as Scene > Editable Children does, undone with the change), "
         + "or make the change in %s itself.") % [String(root.get_path_to(node)), " inside ".join(names), innermost.scene_file_path])
     return {}
+
+## The scene file that brings `node` into the edited scene: that of the instance it is part of, or
+## the scene the edited one inherits from. "" for a node of the edited scene itself. Godot saves
+## neither another name for such a node nor that it is gone.
+func bringing_scene(root: Node, node: Node) -> String:
+    if node == root:
+        return ""
+    if node.owner != null and node.owner != root:
+        return node.owner.scene_file_path
+    return str(_inherited_nodes(root.scene_file_path).get(String(root.get_path_to(node)), ""))
+
+## The nodes the scenes that scene_path inherits from bring: path from the root -> the scene file.
+## They are read from the saved scenes and kept until scene_path changes.
+func _inherited_nodes(scene_path: String) -> Dictionary:
+    if scene_path.is_empty() or not FileAccess.file_exists(scene_path):
+        return {}
+    var version: String = "%s %d" % [scene_path, FileAccess.get_modified_time(scene_path)]
+    if _inherited.get("version", "") != version:
+        var nodes: Dictionary = {}
+        var scene: PackedScene = load(scene_path) as PackedScene
+        while scene != null and scene.get_state().get_node_count() > 0:
+            # The first node of an inheriting scene is an instance of the scene it inherits from.
+            scene = scene.get_state().get_node_instance(0)
+            if scene == null:
+                break
+            var state: SceneState = scene.get_state()
+            for index: int in state.get_node_count():
+                var path: String = String(state.get_node_path(index)).trim_prefix("./")
+                if not nodes.has(path):
+                    nodes[path] = scene.resource_path
+        _inherited = {"version": version, "nodes": nodes}
+    return _inherited["nodes"]
 
 ## Adds turning on Editable Children for `locked` to the action being built.
 func add_make_editable(root: Node, locked: Array[Node]) -> void:
@@ -1229,6 +1264,12 @@ func remove_node(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> voi
                 node_path, String(root.get_path_to(instance)), instance.scene_file_path, instance.scene_file_path])
         return
 
+    var base_scene: String = bringing_scene(root, target_node)
+    if not base_scene.is_empty():
+        send_error(peer, cmd_id, ("'%s' comes from %s, which this scene inherits from, and Godot cannot delete a node of the inherited scene. "
+            + "Hide it with godot_set_node_properties {\"visible\": false}, or remove it from %s itself.") % [node_path, base_scene, base_scene])
+        return
+
     var parent: Node = target_node.get_parent()
     var index: int = target_node.get_index()
     var owned: Array[Node] = []
@@ -1541,6 +1582,11 @@ func set_node_properties(peer: WebSocketPeer, cmd_id: String, params: Dictionary
     if target_node == null:
         send_error(peer, cmd_id, "Node not found at path: " + node_path, "NOT_FOUND")
         return
+    if properties.has("name"):
+        var unnamed: String = _rename_problem(root, target_node, properties["name"])
+        if not unnamed.is_empty():
+            send_error(peer, cmd_id, "No properties were changed. name: " + unnamed)
+            return
     var guard: Dictionary = editable_instances_or_error(peer, cmd_id, root, target_node, params)
     if guard.is_empty():
         return
@@ -1563,6 +1609,12 @@ func set_node_properties(peer: WebSocketPeer, cmd_id: String, params: Dictionary
         send_error(peer, cmd_id, "No properties were changed. " + "; ".join(kept))
         return
 
+    # A new name is followed by the paths that lead to the node, as the Scene dock does.
+    var rename: RefCounted = null
+    if converted.has("name"):
+        converted["name"] = _name_godot_gives(target_node, str(converted["name"]))
+        rename = NodeRename.new(self, root, target_node, converted["name"], converted.keys())
+
     if undo_redo != null:
         undo_redo.create_action("Set Properties on " + String(target_node.name), UndoRedo.MERGE_DISABLE, root)
         for prop_name: String in converted:
@@ -1581,6 +1633,8 @@ func set_node_properties(peer: WebSocketPeer, cmd_id: String, params: Dictionary
         if not new_meta.is_empty():
             undo_redo.add_do_method(target_node, "notify_property_list_changed")
             undo_redo.add_undo_method(target_node, "notify_property_list_changed")
+        if rename != null:
+            rename.call("add_to", undo_redo)
         add_make_editable(root, locked)
         undo_redo.commit_action()
     else:
@@ -1592,6 +1646,8 @@ func set_node_properties(peer: WebSocketPeer, cmd_id: String, params: Dictionary
         for prop_name: String in stepped:
             var step: Array = stepped[prop_name]
             (step[0] as Object).set(step[1], step[2])
+        if rename != null:
+            rename.call("apply_now")
 
     converted.merge(new_meta)
     var applied: Dictionary = {}
@@ -1602,9 +1658,30 @@ func set_node_properties(peer: WebSocketPeer, cmd_id: String, params: Dictionary
         applied[prop_name] = describe_value((step[0] as Object).get(step[1]))
     mark_scene_dirty()
     var answer: Dictionary = {"updated": true, "node_path": node_path, "applied": applied}
+    if rename != null:
+        answer["node_path"] = String(root.get_path_to(target_node))
+        rename.call("report", answer)
     if not locked.is_empty():
         answer["made_editable"] = editable_paths(root, locked)
     send_success(peer, cmd_id, answer)
+
+## Why the node cannot be given this name, or "".
+func _rename_problem(root: Node, node: Node, wanted: Variant) -> String:
+    if str(wanted).strip_edges().is_empty():
+        return "a node's name must not be empty"
+    var brought_by: String = bringing_scene(root, node)
+    if brought_by.is_empty():
+        return ""
+    return "'%s' comes from %s, and Godot saves no other name for it in this scene; rename it in %s" % [String(root.get_path_to(node)), brought_by, brought_by]
+
+## The name node gets when it is renamed to wanted: Godot replaces the characters it forbids and
+## numbers a name a sibling has.
+func _name_godot_gives(node: Node, wanted: String) -> String:
+    var before: StringName = node.name
+    node.name = wanted
+    var given: String = String(node.name)
+    node.name = before
+    return given
 
 # --- Viewport --------------------------------------------------------------------------
 
