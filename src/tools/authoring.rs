@@ -45,19 +45,19 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_connect_signal",
             "Connects a signal in the edited scene with CONNECT_PERSIST (undoable). The target must already have the method (attach its script first); an existing connection is refused.",
-            json!({"node_path": s(""), "signal_name": s(""), "target_path": s("Default: the same node."), "method": s(""), "make_editable": super::make_editable_param()}),
+            json!({"node_path": s("The node that emits; . is the root."), "signal_name": s("One of its signals (godot_list_signals)."), "target_path": s("Default: the same node."), "method": s("Method of the target to call."), "make_editable": super::make_editable_param()}),
             &["node_path", "signal_name", "method"],
         ).additive_idempotent(),
         tool(
             "godot_list_signals",
             "Lists signals of a node in the edited scene.",
-            json!({"node_path": s("")}),
+            json!({"node_path": s("Relative to the scene root. Default: the root.")}),
             &[],
         ).read_only(),
         tool(
             "godot_create_resource",
             "Creates a .tres of a built-in Resource class; never replaces a file. Uses the editor when connected; else writes it with a uid and removes it with an error if a headless Godot cannot load it.",
-            json!({"resource_path": s(""), "class_name": s("For example StandardMaterial3D."), "project_path": s("")}),
+            json!({"resource_path": s("New res:// file ending in .tres."), "class_name": s("For example StandardMaterial3D."), "project_path": s("")}),
             &["resource_path", "class_name"],
         ).additive_idempotent(),
         tool(

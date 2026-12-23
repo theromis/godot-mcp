@@ -15,25 +15,25 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_game_tree",
             "Lists live nodes in the running game (path, class, position, visible text).",
-            json!({"run_id": s(""), "root": s("Default: current scene. \"/root\" includes autoloads."), "depth": ir("Levels below root. Default 32.", 0, None), "max_nodes": ir("Default 150.", 1, Some(400)), "name": s(""), "class": s(""), "group": s(""), "text": s("")}),
+            json!({"run_id": s(""), "root": s("Default: current scene. \"/root\" includes autoloads."), "depth": ir("Levels below root. Default 32.", 0, None), "max_nodes": ir("Default 150.", 1, Some(400)), "name": s("Part of the node name, any case."), "class": s("Engine class, such as Button; classes that extend it count."), "group": s("Group name."), "text": s("Part of the visible text, any case.")}),
             &[],
         ).read_only(),
         tool(
             "godot_game_get",
             "Reads a live node's properties, groups and optionally signals and methods. '/' reads a Dictionary key or Object property (get only); ':' steps through a Resource (material_override:shader_parameter/x). A missing segment goes to property_errors; the rest is returned. A name containing '/' (metadata/note, shader_parameter/x) is used whole. Private names are refused, except in a ':' resource step; script is omitted.",
-            json!({"run_id": s(""), "path": s("Node path relative to the current scene, or /root/..."), "properties": {"type": "array", "items": {"type": "string"}}, "signals": b(), "methods": b()}),
+            json!({"run_id": s(""), "path": s("Node path relative to the current scene, or /root/..."), "properties": {"type": "array", "items": {"type": "string"}, "description": "Names to read. Default: all."}, "signals": b("List its signals too."), "methods": b("List its methods too.")}),
             &[],
         ).read_only(),
         tool(
             "godot_game_set",
             "Sets properties on a live node; nothing is saved. Values convert to the property's type: numbers, arrays for vectors and colors, Godot literal strings (\"Vector3(1, 2, 3)\"), and a res:// resource path or null for an Object property. Every value is checked and read back; an error (wrong type, missing property or key, read-only property, rejecting setter) names it and changes nothing. '/' writes a Dictionary key or Object property, never through a Node, and never creates a missing key; a name containing '/' (metadata/note) is used whole; ':' steps through a Resource (material_override:shader_parameter/x). Refuses script and private segments.",
-            json!({"run_id": s(""), "path": s(""), "properties": {"type": "object"}}),
+            json!({"run_id": s(""), "path": s("Default: the current scene's root."), "properties": {"type": "object", "description": "Property names and their new values."}}),
             &["properties"],
         ).destructive_idempotent(),
         tool(
             "godot_game_call",
             "Calls one method on a live node. The method must be listed in permit; refused if it can quit, evaluate code, call a method by name (call, callv, call_group, propagate_call, rpc, emit_signal, notification), set a property by name (set, set_deferred, set_indexed and their thread-safe and thread-group variants) or free or replace a node (free, queue_free, replace_by, create_instance); the godot-mcp runtime node is never called. JSON strings become StringName or NodePath where the method takes one. A wrong number of arguments and a script error in the method are errors; errors lists what it logged. If the node leaves the tree (scene change), the answer has left_tree true.",
-            json!({"run_id": s(""), "path": s(""), "method": s(""), "args": {"type": "array"}, "permit": {"type": "array", "items": {"type": "string"}, "description": "Methods this call is allowed to invoke. Must include method."}}),
+            json!({"run_id": s(""), "path": s("Default: the current scene's root."), "method": s("Method name."), "args": {"type": "array", "description": "Arguments in order."}, "permit": {"type": "array", "items": {"type": "string"}, "description": "Methods this call is allowed to invoke. Must include method."}}),
             &["method", "permit"],
         ).destructive(),
         tool(
@@ -51,13 +51,13 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_game_signals",
             "Lists a live node's signals and current connections.",
-            json!({"run_id": s(""), "path": s("")}),
+            json!({"run_id": s(""), "path": s("Default: the current scene's root.")}),
             &[],
         ).read_only(),
         tool(
             "godot_game_observe",
             "Connects to signals for a few frames and returns the ones that fired, then disconnects. Refused while the game is held: step with godot_game_physics, then read with godot_game_signals.",
-            json!({"run_id": s(""), "path": s(""), "signals": {"type": "array", "items": {"type": "string"}}, "frames": ir("Frames to watch, default 1.", 1, Some(600))}),
+            json!({"run_id": s(""), "path": s("Default: the current scene's root."), "signals": {"type": "array", "items": {"type": "string"}, "description": "Signal names."}, "frames": ir("Frames to watch, default 1.", 1, Some(600))}),
             &["signals"],
         ).read_only(),
         tool(
@@ -69,7 +69,7 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_game_input",
             "Injects input as a list of steps. phase: tap (default), press, release; touch move drags a touch already down. click_node taps the center of a Control, Node2D or Node3D and returns at. swipe, path and circle are drags of at most 600 frames. Pointer positions use coordinate_space; the answer gives window_per_viewport_pixel and window_offset. A failed step releases everything held. Over 20 steps answer ok_count and failed unless verbose. Held game: steps apply at once, taps stay down hold_ticks ticks; wait, text, swipe, path and circle are refused; leaving the hold releases everything.",
-            json!({"run_id": s(""), "steps": {"type": "array", "items": step_schema()}, "warp_mouse": {"type": "boolean", "description": "Also move the OS cursor. Default false."}, "coordinate_space": {"type": "string", "enum": ["viewport", "window"], "description": "viewport (default): root viewport pixels after content scale, as _input sees them; window: window pixels."}, "emulate_mouse": {"type": "boolean", "description": "false: touch emits no emulated mouse events in this call. Default: project setting."}, "verbose": {"type": "boolean", "description": "Return every step even beyond 20. Default false."}, "hold_ticks": ir("Held game: ticks a tap stays down, default 2.", 1, Some(600))}),
+            json!({"run_id": s(""), "steps": {"type": "array", "items": step_schema(), "description": "Run in order."}, "warp_mouse": {"type": "boolean", "description": "Also move the OS cursor. Default false."}, "coordinate_space": {"type": "string", "enum": ["viewport", "window"], "description": "viewport (default): root viewport pixels after content scale, as _input sees them; window: window pixels."}, "emulate_mouse": {"type": "boolean", "description": "false: touch emits no emulated mouse events in this call. Default: project setting."}, "verbose": {"type": "boolean", "description": "Return every step even beyond 20. Default false."}, "hold_ticks": ir("Held game: ticks a tap stays down, default 2.", 1, Some(600))}),
             &["steps"],
         ).additive(),
         tool(
@@ -143,13 +143,13 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_debug_breakpoints",
             "Lists, adds or removes breakpoints on a process run (Godot's core:breakpoint). Editor Play uses the editor's own debugger.",
-            json!({"run_id": s(""), "action": {"type": "string", "enum": ["list", "add", "remove", "clear"]}, "breakpoint": s("res://script.gd:LINE")}),
+            json!({"run_id": s(""), "action": {"type": "string", "enum": ["list", "add", "remove", "clear"], "description": "Default list. add and remove need breakpoint."}, "breakpoint": s("res://script.gd:LINE")}),
             &[],
         ).additive_idempotent(),
         tool(
             "godot_debug_control",
             "Pause, resume, or step a process run that this server is debugging. Pause is refused on a game held with godot_game_physics: it is already still.",
-            json!({"run_id": s(""), "action": {"type": "string", "enum": ["pause", "resume", "step_into", "step_over", "step_out"]}, "wait_seconds": ir("How long to wait for the next stop. Default 10.", 0, Some(300))}),
+            json!({"run_id": s(""), "action": {"type": "string", "enum": ["pause", "resume", "step_into", "step_over", "step_out"], "description": "A step needs a stopped game."}, "wait_seconds": ir("How long to wait for the next stop. Default 10.", 0, Some(300))}),
             &["action"],
         ).additive(),
         tool(
@@ -177,8 +177,8 @@ fn i(description: &str) -> Value {
     }
 }
 
-fn b() -> Value {
-    json!({"type": "boolean"})
+fn b(description: &str) -> Value {
+    json!({"type": "boolean", "description": description})
 }
 
 /// The fields of one `godot_game_input` step, so a caller does not have to guess them. The

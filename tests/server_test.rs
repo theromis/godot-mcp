@@ -370,3 +370,25 @@ fn the_tool_list_stays_within_its_size_budget() {
          shorten descriptions and move detail to docs/"
     );
 }
+
+/// A parameter without a description is a guess for the caller. `run_id` and `project_path` mean
+/// the same in every tool and are explained where they matter.
+#[test]
+fn every_parameter_says_what_it_takes() {
+    let mut silent = Vec::new();
+    for tool in ToolManager::list_tools() {
+        let schema = serde_json::to_value(&tool).expect("tool");
+        for (name, property) in schema["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties")
+        {
+            let described = property["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty());
+            if !described && name != "run_id" && name != "project_path" {
+                silent.push(format!("{} {name}", tool.name));
+            }
+        }
+    }
+    assert!(silent.is_empty(), "{silent:#?}");
+}
