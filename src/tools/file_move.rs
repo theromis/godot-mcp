@@ -506,14 +506,15 @@ impl Plan {
             .collect()
     }
 
-    /// The report before anything changed: a dry run, or a refused call.
+    /// The report when nothing changed: a dry run, which counts what it would move, or a refused
+    /// call, which moved nothing.
     fn report(&self, source: &str, dry_run: bool) -> Value {
         json!({
             "source": source,
             "dry_run": dry_run,
             "moved": [],
             "would_move": self.listing(),
-            "files_moved": self.files.len(),
+            "files_moved": if dry_run { self.files.len() } else { 0 },
             "would_rewrite": self.rewritten(),
             "imported": self.imported_listing(),
             "binary_references": self.binary.iter().map(|(now, _)| now.clone()).collect::<Vec<_>>(),

@@ -224,7 +224,22 @@ async fn write_scene(tools: &ToolManager, args: &Value) -> ToolResult {
     };
     let (native_type, script) = match tools.cli.class_kind(root_type).await {
         Ok(ClassKind::Scene) => (root_type.to_string(), None),
-        Ok(_) => match global_class_root(tools, &project, root_type).await {
+        // An extension of the project may add what the engine lacks, and a script class may not
+        // take an engine class's name, so only an unknown name is looked up further.
+        Ok(kind @ (ClassKind::Resource | ClassKind::Other)) => {
+            return ToolResult::error(
+                format!(
+                    "Class '{root_type}' is not a Node type a scene can have as its root: {}",
+                    if kind == ClassKind::Resource {
+                        "it is a resource class"
+                    } else {
+                        "the engine has it, but it is no Node class or is abstract"
+                    }
+                ),
+                &["Use a Node class the engine can create, such as Node2D, Node3D or Control"],
+            );
+        }
+        Ok(ClassKind::Unknown) => match global_class_root(tools, &project, root_type).await {
             Ok((native, script)) => (native, Some(script)),
             Err(result) => return result,
         },

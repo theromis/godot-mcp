@@ -278,7 +278,7 @@ impl ToolManager {
             Err(e) => ToolResult::error(
                 format!("Failed to retrieve Godot version: {e}"),
                 &[
-                    "Verify GODOT_PATH in .env",
+                    "Set GODOT_PATH in the MCP client's \"env\" block or in your own settings file (docs/configuration.md); a project's .env cannot set it",
                     "Ensure Godot executable is installed and reachable",
                 ],
             ),
@@ -1001,18 +1001,53 @@ fn editor_error_hints(message: &str) -> &'static [&'static str] {
                 "If the message says the game has no window, start the game without headless with godot_run_project",
                 "Otherwise read the message for what the running game needs",
             ],
-            "NOT_FOUND" => &[
-                "Look up the node path with godot_game_tree; paths are relative to the current scene",
-            ],
+            "NOT_FOUND" => missing_in_game_hints(message),
             "BAD_PARAMS" => &[
                 "Fix the parameter the message names; its shape is in the tool's inputSchema from tools/list",
             ],
             _ => &["Read the message; the running game refused the request"],
         };
     }
+    if message.contains("Unknown property '") {
+        return &["Read the property names with godot_get_node_properties"];
+    }
+    if message.contains(": expected ") && message.contains(" but got ") {
+        return &[
+            "Send a value of the type the message names; godot_get_node_properties shows the values a node of that class has now",
+        ];
+    }
     message_code(message)
         .and_then(editor_code_hints)
         .unwrap_or(&["Correct the arguments according to the message above and retry"])
+}
+
+/// Recovery hints for what the running game did not find, read from the words of its message:
+/// the code is the same for a node, a property and a wait that ran out.
+fn missing_in_game_hints(message: &str) -> &'static [&'static str] {
+    let has = |words: &str| message.contains(words);
+    if has("Timed out waiting") {
+        &[
+            "Wait longer, or check with godot_game_tree and godot_run_output that the game gets there at all",
+        ]
+    } else if has("has no signal") {
+        &["List the node's signals with godot_game_signals"]
+    } else if has("has no method") {
+        &["List the node's methods with godot_game_get and methods: true"]
+    } else if has("has no function") {
+        &["Pass a function the script has, or add it to the file: it is read again on every call"]
+    } else if has("No script exists") {
+        &["Check the res:// path; create the script with godot_create_script"]
+    } else if has("No baseline named") {
+        &[
+            "Save the image first with godot_game_screenshot and save_baseline; a new run starts without baselines",
+        ]
+    } else if has("registered no command") {
+        &["Read the commands the project registered in adapter.commands of godot_game_state"]
+    } else if has("Property '") && has("does not exist") {
+        &["List the node's properties with godot_game_get (no properties argument)"]
+    } else {
+        &["Look up the node path with godot_game_tree; paths are relative to the current scene"]
+    }
 }
 
 /// The code an addon without error codes means, read from the words of its message. Used only

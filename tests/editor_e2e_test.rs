@@ -8425,3 +8425,76 @@ async fn an_edited_tool_script_runs_once() {
         );
     }
 }
+
+/// Answers and refusals of the editor say what is the case: the script a new node carries, that
+/// nothing was set, what an enum takes, why a reload is refused, and which tool goes on.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn editor_answers_say_what_was_done_and_what_was_wrong() {
+    let editor = start_editor_with(
+        None,
+        "",
+        &[
+            ("holder.gd", "class_name SimHolder\nextends Node3D\n"),
+            (
+                "main.tscn",
+                "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node3D\"]\n",
+            ),
+            (
+                "other.tscn",
+                "[gd_scene format=3]\n\n[node name=\"Other\" type=\"Node3D\"]\n",
+            ),
+        ],
+        "",
+    )
+    .await;
+    let bridge = &editor.bridge;
+    let call = |command: &'static str, params: Value| async move {
+        bridge.send_command(command, params).await
+    };
+    call("open_scene", json!({"scene_path": "res://main.tscn"}))
+        .await
+        .expect("open main");
+
+    let closed = call("get_scene_tree", json!({"scene_path": "res://other.tscn"})).await;
+    expect_error(closed, "godot_open_scene");
+
+    let added = call(
+        "add_node",
+        json!({"node_type": "SimHolder", "node_name": "H"}),
+    )
+    .await
+    .expect("add a node of a script class");
+    assert_eq!(added["class"], "Node3D", "{added}");
+    assert_eq!(added["script"], "res://holder.gd", "{added}");
+    let plain = call("add_node", json!({"node_type": "Node3D"}))
+        .await
+        .expect("add a plain node");
+    assert!(plain.get("script").is_none(), "{plain}");
+
+    let nothing = call(
+        "set_node_properties",
+        json!({"node_path": "H", "properties": {}}),
+    )
+    .await
+    .expect("set nothing");
+    assert_eq!(nothing["updated"], false, "{nothing}");
+
+    let by_name = call(
+        "set_node_properties",
+        json!({"node_path": "H", "properties": {"process_mode": "Always"}}),
+    )
+    .await;
+    expect_error(by_name, "3 = Always");
+
+    // The file is as the editor loaded it: only the unsaved work is in the way.
+    let refused = call(
+        "open_scene",
+        json!({"scene_path": "res://main.tscn", "reload": true}),
+    )
+    .await
+    .expect_err("unsaved work")
+    .to_string();
+    assert!(refused.contains("unsaved editor changes"), "{refused}");
+    assert!(!refused.contains("on disk has changed"), "{refused}");
+}

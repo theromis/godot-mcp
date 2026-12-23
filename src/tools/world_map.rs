@@ -69,10 +69,7 @@ pub async fn call(tools: &ToolManager, args: Value) -> ToolResult {
         Err(problem) => {
             return ToolResult::error(
                 format!("Invalid world map request: {problem}"),
-                &[
-                    "Check the arguments against the godot_world_map inputSchema and retry",
-                    "List the directory with godot_list_files to see which scenes it holds",
-                ],
+                &[request_hint(&problem)],
             );
         }
     };
@@ -83,7 +80,6 @@ pub async fn call(tools: &ToolManager, args: Value) -> ToolResult {
                 format!("Invalid world map request: {problem}"),
                 &[
                     "Pass output_path as a .png file inside the project, such as res://.maps/world.png",
-                    "Pass detail as summary, problems or scenes",
                 ],
             );
         }
@@ -408,6 +404,18 @@ fn output_tail(run: &crate::cli_runner::ScriptRun) -> String {
 
 /// Checks the arguments and turns them into the request the map script reads: the scenes as
 /// sorted, distinct res:// paths of existing scene files of the project, and checked numbers.
+fn request_hint(problem: &str) -> &'static str {
+    if problem.contains(" matches ") {
+        "Change glob (file names such as zone_*.tscn, default *.tscn), pass recursive: true for scenes in subfolders, or name the files in scenes"
+    } else if problem.starts_with("give dir") {
+        "Pass dir: a res:// folder of scenes, or scenes: a list of res:// scene paths"
+    } else if problem.starts_with("rect") {
+        "Pass four numbers in metres, the smaller corner first, such as rect: [-50, -50, 50, 50], or leave rect out to map everything"
+    } else {
+        "Correct the argument the message names; its type and limits are in the godot_world_map inputSchema"
+    }
+}
+
 pub(crate) fn map_request(project: &Path, args: &Value) -> Result<Value, String> {
     let mut scenes: Vec<String> = Vec::new();
     if let Some(dir) = args.get("dir") {

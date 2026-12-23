@@ -860,7 +860,7 @@ func get_scene_tree(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> 
         var open_paths: PackedStringArray = EditorInterface.get_open_scenes()
         var idx: int = open_paths.find(scene_path)
         if idx == -1:
-            send_error(peer, cmd_id, "Scene is not currently open in the editor: " + scene_path + ". Use get_open_scenes to list open scenes, or open_scene to open it first.", "NOT_FOUND")
+            send_error(peer, cmd_id, "Scene is not currently open in the editor: " + scene_path + ". Use godot_get_open_scenes to list open scenes, or godot_open_scene to open it first.", "NOT_FOUND")
             return
         root = EditorInterface.get_open_scene_roots()[idx]
 
@@ -1302,6 +1302,9 @@ func add_node(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void:
         "class": new_node.get_class(),
         "path": String(root.get_path_to(new_node))
     }
+    var attached: Script = new_node.get_script() as Script
+    if attached != null and scene_param.is_empty() and not attached.resource_path.is_empty():
+        answer["script"] = attached.resource_path
     if converted.has("script"):
         report_script_problem(answer, converted["script"] as Script)
     if created.has("path"):
@@ -1685,6 +1688,9 @@ func set_node_properties(peer: WebSocketPeer, cmd_id: String, params: Dictionary
     if guard.is_empty():
         return
     var locked: Array[Node] = guard["locked"]
+    if properties.is_empty() and locked.is_empty():
+        send_success(peer, cmd_id, {"updated": false, "node_path": node_path, "applied": {}})
+        return
 
     # Validate and convert everything first so a bad value never leaves a half-applied change.
     var checked: Dictionary = convert_properties(target_node, properties, root)
@@ -2160,7 +2166,8 @@ func _reload_decision(scene_path: String, force: bool, discard: bool) -> Diction
     if not open:
         return {"reload": false}
     if _has_unsaved_changes(scene_path) and not discard:
-        return {"error": "Scene '%s' has unsaved editor changes and the file on disk has changed. Save it, or open it again with discard: true to reload from disk. Reloading drops this scene's undo history." % scene_path}
+        var state: String = "has unsaved editor changes and the file on disk has changed" if changed else "has unsaved editor changes, which a reload would lose"
+        return {"error": "Scene '%s' %s. Save it, or open it again with discard: true to reload from disk. Reloading drops this scene's undo history." % [scene_path, state]}
     return {"reload": true}
 
 func _has_unsaved_changes(scene_path: String) -> bool:

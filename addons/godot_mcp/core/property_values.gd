@@ -379,7 +379,25 @@ static func convert_property_value(info: Dictionary, raw: Variant) -> Dictionary
         if parsed != null and typeof(parsed) == expected:
             return {"value": parsed}
 
-    return {"error": "expected %s but got %s (%s)" % [property_type_name(info), type_string(typeof(raw)), describe_value(raw)]}
+    return {"error": "expected %s%s but got %s (%s)" % [property_type_name(info), enum_choices(info), type_string(typeof(raw)), describe_value(raw)]}
+
+## The numbers an enum property takes, with their names: " (0 = Inherit, 1 = Pausable)"; "" for
+## any other property. A long enum (the keys of a keyboard) is cut.
+static func enum_choices(info: Dictionary) -> String:
+    if int(info["type"]) != TYPE_INT or int(info.get("hint", PROPERTY_HINT_NONE)) != PROPERTY_HINT_ENUM:
+        return ""
+    var choices: PackedStringArray = []
+    var number: int = 0
+    for option: String in str(info.get("hint_string", "")).split(",", false):
+        if choices.size() == 24:
+            choices.append("...")
+            break
+        var parts: PackedStringArray = option.split(":")
+        if parts.size() > 1:
+            number = int(parts[1])
+        choices.append("%d = %s" % [number, parts[0].strip_edges()])
+        number += 1
+    return "" if choices.is_empty() else " (%s)" % ", ".join(choices)
 
 ## A value text parsed with str_to_var: {"value"}, or {"error"} when the text uses a constructor
 ## that is not a built-in type. Parsing Object(...) creates an Object and Resource(...) loads a

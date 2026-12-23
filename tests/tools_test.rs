@@ -3992,6 +3992,42 @@ async fn each_failure_class_gets_its_own_hint_and_never_the_generic_one() {
             "godot_game_tree",
         ),
         (
+            r#"{"code":"NOT_FOUND","message":"Property 'spede' does not exist."}"#,
+            "godot_game_get",
+        ),
+        (
+            r#"{"code":"NOT_FOUND","message":"Node 'Clock' has no signal 'nope'."}"#,
+            "godot_game_signals",
+        ),
+        (
+            r#"{"code":"NOT_FOUND","message":"Node 'Clock' has no method 'nope'."}"#,
+            "methods: true",
+        ),
+        (
+            r#"{"code":"NOT_FOUND","message":"No baseline named 'nope' is saved in this run."}"#,
+            "save_baseline",
+        ),
+        (
+            r#"{"code":"NOT_FOUND","message":"The project registered no command named 'nope'."}"#,
+            "adapter.commands",
+        ),
+        (
+            r#"{"code":"NOT_FOUND","message":"Timed out waiting for 'ready' after 2 game seconds."}"#,
+            "Wait longer",
+        ),
+        (
+            r#"{"code":"NOT_FOUND","message":"The script res://t.gd has no function go()."}"#,
+            "function the script has",
+        ),
+        (
+            "No node was added. Unknown property 'nope' on Node2D",
+            "godot_get_node_properties",
+        ),
+        (
+            "No properties were changed. position: expected Vector2 but got String (\"left\")",
+            "godot_get_node_properties",
+        ),
+        (
             r#"{"code":"BAD_PARAMS","message":"steps[0]: unknown type 'action'."}"#,
             "inputSchema",
         ),
@@ -4303,6 +4339,12 @@ async fn the_fallbacks_refuse_a_class_the_engine_cannot_use_and_write_no_file() 
         let refused = call_classified("godot_create_scene", scene_with(class, name)).await;
         assert!(refused.is_error, "{class}: {}", text(&refused));
         assert!(text(&refused).contains("not a Node"), "{}", text(&refused));
+        assert_eq!(
+            text(&refused).contains("no such class"),
+            class == "Nope",
+            "{class}: {}",
+            text(&refused)
+        );
         assert!(
             !project.path().join(format!("{name}.tscn")).exists(),
             "{class}"
@@ -9723,10 +9765,35 @@ async fn world_map_is_listed_and_checks_its_request_before_starting_godot() {
         .await;
     assert!(unmatched.is_error, "{}", text(&unmatched));
     assert!(
-        text(&unmatched).contains("matches tile_*.tscn"),
+        text(&unmatched).contains("matches tile_*.tscn")
+            && text(&unmatched).contains("Change glob"),
         "{}",
         text(&unmatched)
     );
+    // The advice belongs to the argument that is wrong.
+    for (args, advice, other) in [
+        (json!({}), "Pass dir", "output_path"),
+        (
+            json!({"dir": "res://zones", "rect": [0, 0, -5, -5]}),
+            "rect: [-50, -50, 50, 50]",
+            "output_path",
+        ),
+        (
+            json!({"dir": "res://zones", "output_path": "../map.png"}),
+            "res://.maps/world.png",
+            "detail",
+        ),
+    ] {
+        let refused = Arc::clone(&tools)
+            .call_tool("godot_world_map", args.clone())
+            .await;
+        let shown = text(&refused);
+        assert!(
+            refused.is_error && shown.contains(advice),
+            "{args}: {shown}"
+        );
+        assert!(!shown.contains(other), "{args}: {shown}");
+    }
     // A valid request reaches the engine, which is missing here.
     let no_engine = Arc::clone(&tools)
         .call_tool("godot_world_map", json!({"dir": "res://zones"}))
@@ -12041,4 +12108,144 @@ async fn a_scene_tool_says_when_the_editor_holds_another_project() {
             .count();
         assert_eq!(infos, 1, "the project is asked for once per connection");
     }
+}
+
+/// A move the editor refuses reports what it moved: nothing.
+#[tokio::test]
+async fn a_move_the_editor_refuses_counts_no_moved_files() {
+    use common::{MockBridge, Reply};
+    let project = project_dir();
+    std::fs::write(project.path().join("b.gd"), "extends Node\n").expect("script");
+    let dir = project.path().display().to_string();
+    let bridge = MockBridge::start(move |command| match command["type"].as_str() {
+        Some("move_files_check") => Reply::Ok(json!({
+            "refused": [{"path": "res://b.gd", "reason": "unsaved changes"}], "warnings": []
+        })),
+        _ => Reply::Ok(json!({"project_dir": dir, "project_path": dir})),
+    })
+    .await;
+    let result = editor_manager(&bridge)
+        .call_tool(
+            "godot_move_file",
+            json!({"moves": [{"from": "res://b.gd", "to": "res://c.gd"}]}),
+        )
+        .await;
+    let shown = text(&result);
+    assert!(
+        result.is_error && shown.contains("unsaved changes"),
+        "{shown}"
+    );
+    assert!(shown.contains("\"files_moved\": 0"), "{shown}");
+}
+
+/// A script in another encoding is named, and the advice is to convert it.
+#[tokio::test]
+async fn a_script_that_is_not_utf8_is_named_by_the_code_tools() {
+    let project = project_dir();
+    std::fs::write(
+        project.path().join("latin1.gd"),
+        b"extends Node\n# caf\xe9\n",
+    )
+    .expect("script");
+    for (tool, more) in [
+        ("godot_code_diagnostics", json!({})),
+        ("godot_code_symbols", json!({})),
+        ("godot_code_definition", json!({"line": 1, "character": 1})),
+    ] {
+        let mut args = json!({"script_path": "res://latin1.gd", "project_path": project.path()});
+        if let (Some(args), Some(more)) = (args.as_object_mut(), more.as_object()) {
+            args.extend(more.clone());
+        }
+        let result = call(tool, args).await;
+        let shown = text(&result);
+        assert!(result.is_error, "{tool}: {shown}");
+        assert!(
+            shown.contains("res://latin1.gd is not valid UTF-8") && shown.contains("Convert"),
+            "{tool}: {shown}"
+        );
+    }
+}
+
+/// An unknown parameter is named by its start: a key can be as long as the message that holds it.
+#[tokio::test]
+async fn a_very_long_unknown_parameter_is_shortened_in_the_refusal() {
+    let mut args = serde_json::Map::new();
+    args.insert("b".repeat(200_000), json!(1));
+    let result = call("godot_get_version", Value::Object(args)).await;
+    let shown = text(&result);
+    assert!(
+        result.is_error && shown.contains("Unknown parameter 'bbbb"),
+        "{shown:.200}"
+    );
+    assert!(shown.len() < 1_000, "{} bytes", shown.len());
+}
+
+/// Without a working engine the advice names the places GODOT_PATH may be set in; a project's
+/// own .env is none of them.
+#[tokio::test]
+async fn the_version_failure_says_where_godot_path_is_set() {
+    let result = call("godot_get_version", json!({})).await;
+    let shown = text(&result);
+    assert!(result.is_error, "{shown}");
+    assert!(shown.contains("\"env\" block"), "{shown}");
+}
+
+/// Advice that names a tool which does not exist sends an agent looking for it.
+#[test]
+fn every_tool_named_in_the_sources_exists() {
+    fn collect(dir: &std::path::Path, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("source folder").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, files);
+            } else if path
+                .extension()
+                .is_some_and(|end| end == "rs" || end == "gd")
+            {
+                files.push(path);
+            }
+        }
+    }
+    // Names that start like a tool's and are none.
+    let other = [
+        "godot_mcp",
+        "godot_path",
+        "godot_paths",
+        "godot_bin",
+        "godot_console_path",
+        "godot_version",
+        "godot_x",
+        "godot_failed",
+        "godot_get_debug_log",
+    ];
+    let names: Vec<String> = ToolManager::list_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    collect(&root.join("src"), &mut files);
+    collect(&root.join("addons"), &mut files);
+    let mut wrong = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(&file).expect("source");
+        // Only what stands in quotes on its line: identifiers of the code may look alike.
+        let quoted = source
+            .lines()
+            .flat_map(|line| line.split('"').skip(1).step_by(2));
+        for word in
+            quoted.flat_map(|text| text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        {
+            // `godot_game_*` stands for a group of tools, `godot_mcp_...` is the addon's own.
+            if word.starts_with("godot_")
+                && !word.ends_with('_')
+                && !word.starts_with("godot_mcp_")
+                && !other.contains(&word)
+                && !names.iter().any(|name| name == word)
+            {
+                wrong.push(format!("{}: {word}", file.display()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

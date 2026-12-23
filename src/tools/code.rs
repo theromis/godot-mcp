@@ -175,6 +175,28 @@ async fn script_file(
             &["Check the path; res:// paths are resolved against the project directory"],
         ));
     }
+    // The language server is sent the text, so another encoding would fail there without a name.
+    match tokio::fs::read(&file).await {
+        Ok(bytes) if std::str::from_utf8(&bytes).is_err() => {
+            return Err(ToolResult::error(
+                format!(
+                    "{} is not valid UTF-8, the only encoding Godot reads scripts in",
+                    crate::paths::res_display(&project, &file)
+                ),
+                &["Convert the file to UTF-8, then retry"],
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(ToolResult::error(
+                format!(
+                    "Cannot read {}: {error}",
+                    crate::paths::res_display(&project, &file)
+                ),
+                &["Check that the file is readable, then retry"],
+            ));
+        }
+    }
     // The editor's own project is the editor's by definition; for a project the caller named,
     // an editor with another project open must not answer for it (CI-7).
     let external_ok = resolved.from_editor || tools.editor_may_serve(&project).await;

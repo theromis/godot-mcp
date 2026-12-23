@@ -149,7 +149,7 @@ fn unknown_keys(at: &str, object: &Map<String, Value>, schema: &Value) -> Option
     let quoted = |names: Vec<&str>| {
         names
             .iter()
-            .map(|name| format!("'{name}'"))
+            .map(|name| format!("'{}'", shortened(name)))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -171,6 +171,15 @@ fn unknown_keys(at: &str, object: &Map<String, Value>, schema: &Value) -> Option
             quoted(accepted)
         )
     })
+}
+
+/// A name as an error shows it: a key can be as long as the message it came in.
+fn shortened(name: &str) -> String {
+    const SHOWN: usize = 80;
+    match name.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{}...", &name[..end]),
+        None => name.to_string(),
+    }
 }
 
 fn check_value(name: &str, value: &Value, property: &Value) -> Result<(), String> {
