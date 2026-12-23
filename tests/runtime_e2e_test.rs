@@ -20,9 +20,13 @@ use std::time::Duration;
 const IGNORE: &str = "needs GODOT_PATH pointing at a Godot 4.5+ executable";
 
 /// A windowed Godot process needs a display server. The Linux CI runner has neither
-/// `DISPLAY` nor `WAYLAND_DISPLAY`, and the game exits before its runtime says hello.
+/// `DISPLAY` nor `WAYLAND_DISPLAY`, and the game exits before its runtime says hello. The Windows
+/// CI runner has a desktop and no graphics driver Godot can use, so its job says so with
+/// `GODOT_MCP_TEST_NO_WINDOW`.
 fn windowed_game_can_open() -> bool {
-    if cfg!(target_os = "linux") {
+    if std::env::var_os("GODOT_MCP_TEST_NO_WINDOW").is_some() {
+        false
+    } else if cfg!(target_os = "linux") {
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
     } else {
         true
@@ -121,6 +125,9 @@ var touch_drags := 0
 var joy_button := ""
 var joy_axis := 0.0
 var hits := 0
+## How far the square walks before it starts over. A capture taken a whole walk later shows it at
+## the same place, so a test that compares captures makes the walk longer than its pauses.
+var walk := 50
 var last_mouse := Vector2.ZERO
 var scale_seen := 1.0
 var pad_presses := 0
@@ -172,7 +179,7 @@ func _process(_delta: float) -> void:
     queue_redraw()
 
 func _draw() -> void:
-    draw_rect(Rect2(float(hits % 50), 8, 24, 24), Color(1, 0, 0))
+    draw_rect(Rect2(float(hits % walk), 8, 24, 24), Color(1, 0, 0))
 
 func _input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
@@ -2363,11 +2370,19 @@ async fn windowed_screenshot_draws_a_window_that_stopped_drawing() {
     .await;
     assert!(!started.is_error, "{}", text_of(&started));
     let run_id = run_id_of(&started);
+    // A picture at full size shows every pixel the square moves.
+    let far = call(
+        &tools,
+        "godot_game_set",
+        json!({"run_id": run_id, "path": ".", "properties": {"walk": 1000}}),
+    )
+    .await;
+    assert!(!far.is_error, "{}", text_of(&far));
 
     let fresh = call(
         &tools,
         "godot_game_screenshot",
-        json!({"run_id": run_id, "max_dimension": 64}),
+        json!({"run_id": run_id, "max_dimension": 1152}),
     )
     .await;
     assert!(!fresh.is_error, "{}", text_of(&fresh));
@@ -2389,7 +2404,7 @@ async fn windowed_screenshot_draws_a_window_that_stopped_drawing() {
         let forced = call(
             &tools,
             "godot_game_screenshot",
-            json!({"run_id": run_id, "max_dimension": 64}),
+            json!({"run_id": run_id, "max_dimension": 1152}),
         )
         .await;
         assert!(!forced.is_error, "{}", text_of(&forced));
@@ -2406,7 +2421,7 @@ async fn windowed_screenshot_draws_a_window_that_stopped_drawing() {
     let sheet = call(
         &tools,
         "godot_game_screenshot",
-        json!({"run_id": run_id, "max_dimension": 64, "frames": 2}),
+        json!({"run_id": run_id, "max_dimension": 1152, "frames": 2}),
     )
     .await;
     assert!(!sheet.is_error, "{}", text_of(&sheet));
@@ -2421,7 +2436,7 @@ async fn windowed_screenshot_draws_a_window_that_stopped_drawing() {
     let again = call(
         &tools,
         "godot_game_screenshot",
-        json!({"run_id": run_id, "max_dimension": 64}),
+        json!({"run_id": run_id, "max_dimension": 1152}),
     )
     .await;
     assert!(!again.is_error, "{}", text_of(&again));
@@ -2456,6 +2471,14 @@ async fn windowed_screenshot_captures_a_minimized_window() {
     .await;
     assert!(!started.is_error, "{}", text_of(&started));
     let run_id = run_id_of(&started);
+    // A picture at full size shows every pixel the square moves.
+    let far = call(
+        &tools,
+        "godot_game_set",
+        json!({"run_id": run_id, "path": ".", "properties": {"walk": 1000}}),
+    )
+    .await;
+    assert!(!far.is_error, "{}", text_of(&far));
     let first = call(
         &tools,
         "godot_game_screenshot",
@@ -2481,7 +2504,6 @@ async fn windowed_screenshot_captures_a_minimized_window() {
         assert!(!shot.is_error, "{}", text_of(&shot));
         let note = text_of(&shot);
         assert!(!note.contains("STALE"), "{note}");
-        // Full size, so the square's few pixels of movement between two captures show.
         assert!(!note.contains("changed 0 px"), "{note}");
         forced |= note.contains("path forced_draw");
     }
@@ -5670,6 +5692,15 @@ async fn run_script_timeout_keeps_the_lines_godot_printed_before_the_kill() {
     );
     std::fs::write(&settings, without_flush).unwrap();
     let buffered = run().await;
+    if cfg!(windows) {
+        // Godot flushes every line there, whatever the setting says.
+        assert!(buffered.contains("result 99\\n"), "{buffered}");
+        assert!(
+            buffered.contains("\"stdout_buffered\": false"),
+            "{buffered}"
+        );
+        return;
+    }
     assert!(!buffered.contains("result 0\\n"), "{buffered}");
     assert!(buffered.contains("on stderr"), "{buffered}");
     assert!(buffered.contains("\"stdout_buffered\": true"), "{buffered}");
@@ -7429,7 +7460,9 @@ async fn recorded_frames_are_written_off_the_main_thread() {
     assert_eq!(paths.len(), 24, "{report}");
     for (index, path) in paths.iter().enumerate() {
         let expected = shots.path().join(format!("frame-{:04}.png", index + 1));
-        assert_eq!(path, &json!(expected.display().to_string()), "{report}");
+        // Compared as paths: Godot writes "/" on every system.
+        let written = path.as_str().map(std::path::Path::new);
+        assert_eq!(written, Some(expected.as_path()), "{report}");
         let bytes = std::fs::read(&expected)
             .unwrap_or_else(|error| panic!("{}: {error}", expected.display()));
         assert_eq!(png_size(&bytes), Some((640, 360)), "{}", expected.display());

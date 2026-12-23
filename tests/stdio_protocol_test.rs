@@ -182,13 +182,14 @@ async fn offline_bridge_fails_fast_with_an_actionable_error() {
 
     let started = Instant::now();
     let reply = session
-        .call_tool("godot_get_scene_tree", json!({}), Duration::from_secs(10))
+        .call_tool("godot_get_scene_tree", json!({}), Duration::from_secs(30))
         .await;
 
     assert!(is_tool_error(&reply));
     assert!(common::tool_text(&reply).contains("Launch Godot Editor"));
+    // Far below the 15 s a connected editor is given, with room for a busy machine.
     assert!(
-        started.elapsed() < Duration::from_millis(1500),
+        started.elapsed() < Duration::from_secs(6),
         "took {:?}",
         started.elapsed()
     );

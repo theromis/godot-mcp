@@ -97,6 +97,38 @@ jobs:
       - name: Exports
         run: cargo test --test export_e2e_test -- --ignored --test-threads=1
 
+  # The jobs around this one run the engine on Linux only. Paths, pipes, message boxes and killing
+  # processes differ on Windows, and this suite starts games and scripts, so it runs there too.
+  # The runner has no graphics driver Godot can use: the tests that open a window are skipped.
+  godot-windows:
+    name: Godot on Windows (running game and scripts)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      GODOT_MCP_TEST_NO_WINDOW: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install the newest supported Godot build
+        run: |
+          build=$(tr -d '[:space:]' < .github/godot-version)
+          echo "Godot $build"
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/${build}/Godot_v${build}_win64.exe.zip"
+          folder="$(cygpath -u "$RUNNER_TEMP")/godot"
+          unzip -q godot.zip -d "$folder"
+          echo "GODOT_PATH=$(cygpath -w "$folder/Godot_v${build}_win64.exe")" >> "$GITHUB_ENV"
+          echo "GODOT_CONSOLE_PATH=$(cygpath -w "$folder/Godot_v${build}_win64_console.exe")" >> "$GITHUB_ENV"
+
+      - name: Running game and scripts
+        run: cargo test --test runtime_e2e_test -- --ignored --test-threads=1
+
   # One codebase serves every supported Godot version: the same sources run against each older
   # stable build, from MIN_MINOR in plugin.gd up. The newest version is the job above.
   godot-versions:
