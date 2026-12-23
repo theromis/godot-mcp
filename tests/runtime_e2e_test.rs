@@ -6147,7 +6147,8 @@ async fn run_script_reports_a_script_that_godot_could_not_load() {
 }
 
 /// godot_run_script with real Godot: what a script started and left running when it quit (a local
-/// server for the next script, say) is no part of the run and goes on after it.
+/// server for the next script, say) is no part of the run and goes on after it. On macOS and Linux
+/// it shares the script's output, which must not hold up the answer.
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
 async fn run_script_leaves_alone_what_a_finished_script_started() {
@@ -6163,12 +6164,7 @@ async fn run_script_leaves_alone_what_a_finished_script_started() {
     let command = if cfg!(windows) {
         json!(["cmd.exe", "/c", program])
     } else {
-        // Its output is its own: a program that keeps the script's open is waited for.
-        json!([
-            "/bin/sh",
-            "-c",
-            format!("exec '{program}' > /dev/null 2>&1")
-        ])
+        json!([program])
     };
     let answer = call(
         &manager(project.path()),
@@ -6183,6 +6179,11 @@ async fn run_script_leaves_alone_what_a_finished_script_started() {
     .await;
     let answer_text = text_of(&answer);
     assert!(answer_text.contains("STARTED true"), "{answer_text}");
+    assert_eq!(
+        answer_text.contains("\"output_held_open\""),
+        cfg!(unix),
+        "{answer_text}"
+    );
 
     common::wait_for_file(&record).await;
     let before = common::beats(&record);

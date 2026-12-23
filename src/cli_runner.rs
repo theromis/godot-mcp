@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,9 +78,11 @@ const PROGRESS_OUTPUT_INTERVAL: Duration = Duration::from_millis(250);
 /// Without new output, how often the client still hears that the script is running.
 const PROGRESS_HEARTBEAT: Duration = Duration::from_secs(5);
 const PROGRESS_LINE_CHARS: usize = 500;
-/// How long to keep reading after the process tree was killed. A grandchild that
-/// survived the kill must not hold the tool open.
+/// How long to wait for more output once Godot has ended, by itself or killed. What it wrote is in
+/// its pipes by then, but a program it started may hold them open for as long as that one runs.
 const READER_DRAIN: Duration = Duration::from_secs(2);
+/// The most a pipe holds: 64 KiB, or 1 MiB on a Linux system with pages of 64 KiB.
+const PIPE_CAPACITY: usize = 1024 * 1024;
 /// How long the system's kill command may take before the answer goes out without it.
 #[cfg(windows)]
 const KILL_WAIT: Duration = Duration::from_secs(10);
@@ -138,6 +141,9 @@ pub struct ScriptRun {
     /// The project turned off flushing `print()`, so a killed process loses what Godot still held.
     /// Never true on Windows, where Godot flushes all the same.
     pub stdout_buffered: bool,
+    /// Something the script started was still running with `stdout` or `stderr` open when they
+    /// were taken: what it writes later is in neither.
+    pub output_held_open: bool,
 }
 
 /// What the world map process left: its run, the answer JSON and the PNG, when they were written.
@@ -1422,15 +1428,16 @@ impl CliRunner {
         let stderr_stream: Arc<Mutex<StreamRecord>> = Arc::default();
         let [stdout_log, stderr_log] =
             logs.map_or([None, None], |[out, err]| [Some(out), Some(err)]);
+        let godot_ended = watch::Sender::new(None);
         let stdout_task = tokio::spawn(read_stream(
-            tied.child.stdout.take(),
+            OutputPipe::new(tied.child.stdout.take(), &godot_ended),
             Arc::clone(&stdout_buf),
             Arc::clone(&stdout_stream),
             stdout_log,
             Some(ReportFilter::default()),
         ));
         let stderr_task = tokio::spawn(read_stream(
-            tied.child.stderr.take(),
+            OutputPipe::new(tied.child.stderr.take(), &godot_ended),
             Arc::clone(&stderr_buf),
             Arc::clone(&stderr_stream),
             stderr_log,
@@ -1492,18 +1499,20 @@ impl CliRunner {
                 }
             }
         }
-        let (stdout, stderr) = finish_readers(
+        let by_itself = status.is_some();
+        if by_itself {
+            // What the script started and left running is meant to go on.
+            tied.release();
+        }
+        let (stdout, stderr, output_held_open) = finish_readers(
             stdout_task,
             stderr_task,
             stdout_buf.as_ref(),
             stderr_buf.as_ref(),
-            timed_out || stopped_idle,
+            by_itself,
+            &godot_ended,
         )
         .await;
-        if status.is_some() {
-            // It ended by itself: what the script started and left running is meant to go on.
-            tied.release();
-        }
         if let Some(err) = wait_error {
             return Err(McpError::Process(format!(
                 "failed to wait for Godot: {err}"
@@ -1526,6 +1535,7 @@ impl CliRunner {
             stderr_log: stderr_stream.log,
             log_error: stdout_stream.log_error.or(stderr_stream.log_error),
             stdout_buffered: false,
+            output_held_open,
         })
     }
 
@@ -1927,10 +1937,17 @@ impl CliRunner {
         let pid = child.id();
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
-        let stdout_task =
-            tokio::spawn(read_tail(child.stdout.take(), cap, Arc::clone(&stdout_buf)));
-        let stderr_task =
-            tokio::spawn(read_tail(child.stderr.take(), cap, Arc::clone(&stderr_buf)));
+        let godot_ended = watch::Sender::new(None);
+        let stdout_task = tokio::spawn(read_tail(
+            OutputPipe::new(child.stdout.take(), &godot_ended),
+            cap,
+            Arc::clone(&stdout_buf),
+        ));
+        let stderr_task = tokio::spawn(read_tail(
+            OutputPipe::new(child.stderr.take(), &godot_ended),
+            cap,
+            Arc::clone(&stderr_buf),
+        ));
         let (status, timed_out) = match timeout(limit, child.wait()).await {
             Ok(Ok(status)) => (Some(status), false),
             Ok(Err(err)) => {
@@ -1946,12 +1963,14 @@ impl CliRunner {
                 (None, true)
             }
         };
-        let (stdout, stderr) = finish_readers(
+        let duration = started.elapsed();
+        let (stdout, stderr, _) = finish_readers(
             stdout_task,
             stderr_task,
             stdout_buf.as_ref(),
             stderr_buf.as_ref(),
-            timed_out,
+            !timed_out,
+            &godot_ended,
         )
         .await;
         Ok(HeadlessRun {
@@ -1959,7 +1978,7 @@ impl CliRunner {
             timed_out,
             stdout,
             stderr,
-            duration: started.elapsed(),
+            duration,
         })
     }
 
@@ -2185,12 +2204,96 @@ fn text_of(bytes: Vec<u8>) -> String {
     strip_banner(&String::from_utf8_lossy(&bytes))
 }
 
-async fn read_tail<R>(pipe: Option<R>, cap: usize, into: Arc<Mutex<Vec<u8>>>)
+/// What the readers are told when Godot has ended.
+#[derive(Clone, Copy)]
+struct GodotEnded {
+    /// Until when to wait for more output.
+    deadline: Instant,
+    /// It was not killed, so what it left running is meant to go on.
+    by_itself: bool,
+}
+
+/// One of Godot's output pipes, read until the output is over: the pipe has closed, or Godot has
+/// ended and what it wrote is read. The two differ when Godot leaves a program running that writes
+/// to the same pipe.
+struct OutputPipe<R> {
+    pipe: R,
+    ended: watch::Receiver<Option<GodotEnded>>,
+    /// The bytes read since Godot has ended.
+    late: usize,
+    held_open: bool,
+}
+
+impl<R> OutputPipe<R>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    fn new(pipe: Option<R>, ended: &watch::Sender<Option<GodotEnded>>) -> Option<Self> {
+        pipe.map(|pipe| Self {
+            pipe,
+            ended: ended.subscribe(),
+            late: 0,
+            held_open: false,
+        })
+    }
+
+    /// The next bytes, or none when the output is over.
+    async fn read(&mut self, chunk: &mut [u8]) -> std::io::Result<usize> {
+        // All that Godot wrote has been read. A program that prints faster than this reads would
+        // never let it wait, and so never reach the deadline below.
+        if self.late > PIPE_CAPACITY {
+            self.held_open = true;
+            return Ok(0);
+        }
+        let ended = self.ended.borrow().is_some();
+        tokio::select! {
+            // In this order, what is already there is read, however late this reader is. On Windows
+            // tokio reads a pipe on another thread, and there it is what that thread has ready.
+            biased;
+            read = self.pipe.read(chunk) => {
+                let read = read?;
+                if ended {
+                    self.late += read;
+                }
+                Ok(read)
+            }
+            () = given_up(&mut self.ended) => {
+                self.held_open = true;
+                Ok(0)
+            }
+        }
+    }
+
+    /// Lets go of the pipe and says whether something still holds it open. When that is meant to go
+    /// on, what it writes from now on is read and dropped: a closed pipe would end it at its next
+    /// line, and a full one would stop it.
+    fn leave(mut self) -> bool {
+        let goes_on = self.ended.borrow().is_some_and(|ended| ended.by_itself);
+        if self.held_open && goes_on {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut self.pipe, &mut tokio::io::sink()).await;
+            });
+        }
+        self.held_open
+    }
+}
+
+/// Waits until Godot has ended and the deadline has passed.
+async fn given_up(ended: &mut watch::Receiver<Option<GodotEnded>>) {
+    // An error means that the call was cancelled: nobody waits for the output any more.
+    let known = ended.wait_for(Option::is_some).await;
+    if let Some(ended) = known.ok().and_then(|ended| *ended) {
+        tokio::time::sleep_until(ended.deadline).await;
+    }
+}
+
+/// Keeps the last `cap` bytes of a stream. Returns whether something still holds it open.
+async fn read_tail<R>(pipe: Option<OutputPipe<R>>, cap: usize, into: Arc<Mutex<Vec<u8>>>) -> bool
+where
+    R: AsyncRead + Unpin + Send + 'static,
 {
     let Some(mut pipe) = pipe else {
-        return;
+        return false;
     };
     let mut chunk = [0u8; 8192];
     loop {
@@ -2208,6 +2311,7 @@ where
             buf.drain(..drop_n);
         }
     }
+    pipe.leave()
 }
 
 /// What a script's stream carried beyond the tail kept in memory.
@@ -2244,18 +2348,20 @@ fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Reads a script's stream as it is written, keeping the last [`SCRIPT_OUTPUT_CAP`] bytes in
 /// memory. Once the stream outgrows them and `log` names a file, everything it carried goes
 /// there, up to [`SCRIPT_LOG_CAP`]: an ordinary run writes no file. With a `filter`, Godot's frame
-/// reports go into the record and count as nothing the script printed.
+/// reports go into the record and count as nothing the script printed. Returns whether something
+/// still holds the stream open.
 async fn read_stream<R>(
-    pipe: Option<R>,
+    pipe: Option<OutputPipe<R>>,
     into: Arc<Mutex<Vec<u8>>>,
     record: Arc<Mutex<StreamRecord>>,
     log: Option<PathBuf>,
     mut filter: Option<ReportFilter>,
-) where
-    R: AsyncRead + Unpin,
+) -> bool
+where
+    R: AsyncRead + Unpin + Send + 'static,
 {
     let Some(mut pipe) = pipe else {
-        return;
+        return false;
     };
     let mut chunk = [0u8; 8192];
     let mut file: Option<tokio::fs::File> = None;
@@ -2318,6 +2424,7 @@ async fn read_stream<R>(
                 Some(format!("could not write the output log: {err}"));
         }
     }
+    pipe.leave()
 }
 
 async fn open_log(path: &Path) -> std::io::Result<tokio::fs::File> {
@@ -2338,7 +2445,7 @@ async fn write_log(
         return Ok(());
     }
     file.write_all(&bytes[..take]).await?;
-    // Flushed chunk by chunk: a kill may abort this reader at any moment after.
+    // Tokio writes in the background: the answer that names this file has to find all of it there.
     file.flush().await?;
     *logged += take as u64;
     Ok(())
@@ -2429,34 +2536,26 @@ fn last_line(buf: &Mutex<Vec<u8>>) -> Option<String> {
     Some(line.trim_end().chars().take(PROGRESS_LINE_CHARS).collect())
 }
 
-/// Waits for both readers. After a kill, gives up after [`READER_DRAIN`] and aborts a
-/// reader that is still blocked, keeping whatever it already stored.
+/// Waits for both readers of a Godot that has ended, [`READER_DRAIN`] when something still holds its
+/// output open. Returns the text of both streams, and whether something does.
 async fn finish_readers(
-    stdout_task: JoinHandle<()>,
-    stderr_task: JoinHandle<()>,
+    stdout_task: JoinHandle<bool>,
+    stderr_task: JoinHandle<bool>,
     stdout_buf: &Mutex<Vec<u8>>,
     stderr_buf: &Mutex<Vec<u8>>,
-    bound: bool,
-) -> (String, String) {
-    let stdout_abort = stdout_task.abort_handle();
-    let stderr_abort = stderr_task.abort_handle();
-    let joined = async {
-        let _ = stdout_task.await;
-        let _ = stderr_task.await;
-    };
-    let finished = if bound {
-        timeout(READER_DRAIN, joined).await.is_ok()
-    } else {
-        joined.await;
-        true
-    };
-    if !finished {
-        stdout_abort.abort();
-        stderr_abort.abort();
-    }
+    by_itself: bool,
+    ended: &watch::Sender<Option<GodotEnded>>,
+) -> (String, String, bool) {
+    ended.send_replace(Some(GodotEnded {
+        deadline: Instant::now() + READER_DRAIN,
+        by_itself,
+    }));
+    let stdout_held = stdout_task.await.unwrap_or(false);
+    let stderr_held = stderr_task.await.unwrap_or(false);
     (
         text_of(take_tail(stdout_buf)),
         text_of(take_tail(stderr_buf)),
+        stdout_held || stderr_held,
     )
 }
 
@@ -2604,8 +2703,120 @@ fn strip_banner(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{binary_uid_limit, script_errors_in, strip_banner};
+    use super::{
+        GodotEnded, OutputPipe, READER_DRAIN, SCRIPT_OUTPUT_CAP, binary_uid_limit, finish_readers,
+        read_tail, script_errors_in, strip_banner,
+    };
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
+    use tokio::sync::watch;
+    use tokio::time::{Instant, timeout};
+
+    /// What the answer gets from `pipe`, the stdout of a Godot that has ended by itself or was
+    /// killed, and whether something still holds it open.
+    async fn output_of(pipe: DuplexStream, by_itself: bool) -> (String, bool) {
+        let ended = watch::Sender::new(None);
+        let stdout = Arc::default();
+        let stdout_task = tokio::spawn(read_tail(
+            OutputPipe::new(Some(pipe), &ended),
+            SCRIPT_OUTPUT_CAP,
+            Arc::clone(&stdout),
+        ));
+        let stderr_task = tokio::spawn(async { false });
+        let (stdout, _, held_open) = finish_readers(
+            stdout_task,
+            stderr_task,
+            &stdout,
+            &Mutex::default(),
+            by_itself,
+            &ended,
+        )
+        .await;
+        (stdout, held_open)
+    }
+
+    /// An ordinary run: the pipe closes with Godot, so nothing is waited for.
+    #[tokio::test(start_paused = true)]
+    async fn output_that_ends_with_godot_is_read_at_once() {
+        let (mut godot, pipe) = duplex(64);
+        godot.write_all(b"the result\n").await.expect("write");
+        drop(godot);
+
+        let ended = Instant::now();
+        let output = output_of(pipe, true).await;
+
+        assert_eq!(output, ("the result".to_string(), false));
+        assert_eq!(ended.elapsed(), Duration::ZERO);
+    }
+
+    /// Godot left a program running that shares its output. The program must be able to go on
+    /// printing, more than the pipe holds, although nobody wants to know any more.
+    #[tokio::test(start_paused = true)]
+    async fn output_that_is_held_open_is_answered_and_still_read() {
+        let (mut program, pipe) = duplex(64);
+        program.write_all(b"the result\n").await.expect("write");
+
+        let ended = Instant::now();
+        let output = output_of(pipe, true).await;
+
+        assert_eq!(output, ("the result".to_string(), true));
+        assert_eq!(ended.elapsed(), READER_DRAIN);
+        timeout(Duration::from_secs(1), program.write_all(&[b'.'; 1000]))
+            .await
+            .expect("the pipe is full")
+            .expect("the pipe is closed");
+    }
+
+    /// A program with a session of its own survives the kill of the run. Nothing the run started
+    /// was meant to, so nobody keeps its output open.
+    #[tokio::test(start_paused = true)]
+    async fn output_that_outlives_a_kill_is_closed() {
+        let (mut program, pipe) = duplex(64);
+        program.write_all(b"the result\n").await.expect("write");
+
+        let killed = Instant::now();
+        let output = output_of(pipe, false).await;
+
+        assert_eq!(output, ("the result".to_string(), true));
+        assert_eq!(killed.elapsed(), READER_DRAIN);
+        assert!(program.write_all(b"more\n").await.is_err());
+    }
+
+    /// The clock stands still while anything runs here, so the deadline never comes: what ends the
+    /// wait is how much came since Godot has ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_prints_without_a_pause_is_not_waited_for() {
+        let (mut program, pipe) = duplex(SCRIPT_OUTPUT_CAP);
+        tokio::spawn(async move {
+            for _ in 0..1000 {
+                program.write_all(&[b'.'; 8192]).await.expect("write");
+            }
+        });
+
+        let (_, held_open) = output_of(pipe, true).await;
+
+        assert!(held_open, "it was read to its end");
+    }
+
+    /// A slow disk or a busy machine may hold the reader up for longer than the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn output_that_is_already_there_is_read_after_the_deadline() {
+        let (mut program, pipe) = duplex(SCRIPT_OUTPUT_CAP);
+        program.write_all(&[b'.'; 40_000]).await.expect("write");
+        let ended = watch::Sender::new(Some(GodotEnded {
+            deadline: Instant::now(),
+            by_itself: true,
+        }));
+        tokio::time::advance(READER_DRAIN).await;
+
+        let stdout = Arc::default();
+        let pipe = OutputPipe::new(Some(pipe), &ended);
+        let held_open = read_tail(pipe, SCRIPT_OUTPUT_CAP, Arc::clone(&stdout)).await;
+
+        assert!(held_open);
+        assert_eq!(stdout.lock().expect("stdout").len(), 40_000);
+    }
 
     /// A scratch folder holds the request and the answer of one engine call (scene paths,
     /// screenshots): in the shared temporary directory, no other user may read it.

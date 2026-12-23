@@ -12600,6 +12600,8 @@ async fn run_script_leaves_empty_fields_out() {
         .collect();
     assert!(empty.is_empty(), "{empty:?}: {body}");
     assert!(body["exit_code"].is_number(), "{body}");
+    // The script left nothing running, so there is nothing to say about its output.
+    assert!(body.get("output_held_open").is_none(), "{body}");
 }
 
 /// A window without a size cannot be opened, so such a value is refused before anything is asked
