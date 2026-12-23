@@ -319,9 +319,15 @@ async fn an_unusable_release_template_is_an_error_with_the_log() {
     assert!(message.contains("failed (exit code"), "{message}");
     // Godot 4.8 with its own templates installed reads the custom one's architecture first and
     // finds none; without them it says that the template was not found.
+    // The reason itself is in the language of the system, the line before it is not.
     let lower = message.to_lowercase();
+    let translated = lower
+        .split_once("due to configuration errors:\\n")
+        .is_some_and(|(_, reason)| !reason.starts_with('"'));
     assert!(
-        lower.contains("template not found") || lower.contains("custom export template"),
+        translated
+            || lower.contains("template not found")
+            || lower.contains("custom export template"),
         "the reason after Godot's ERROR line is kept: {message}"
     );
     assert!(
