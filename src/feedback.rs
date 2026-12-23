@@ -32,6 +32,10 @@ const SECRET_NAMES: &[&str] = &[
     "secret_key",
     "private_key",
 ];
+/// Types that stand between the name and the value of a declared string.
+const STRING_TYPES: &[&str] = &["String", "StringName", "Variant", "string", "str"];
+/// The word before `token:` in a parser's message.
+const PARSER_WORDS: &[&str] = &["unexpected", "expected", "invalid", "unknown", "illegal"];
 
 /// Prefixes of well-known credential formats, each followed by at least `MIN_AFTER_PREFIX`
 /// characters when it is a credential.
@@ -274,7 +278,8 @@ fn replace_runs(text: &str, in_run: fn(char) -> bool, redact: fn(&str) -> bool) 
     out
 }
 
-/// Replaces the password in `scheme://user:password@host`.
+/// Replaces the password in `scheme://user:password@host`, and user information without a colon,
+/// which is a token then. A password may hold a `/` that was not escaped.
 fn redact_url_passwords(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -283,16 +288,25 @@ fn redact_url_passwords(text: &str) -> String {
         out.push_str(before);
         rest = after;
         let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '<' | '>'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
             .unwrap_or(after.len());
-        if let Some((user_info, _)) = after[..end].rsplit_once('@')
-            && let Some((user, password)) = user_info.split_once(':')
-            && !password.is_empty()
-        {
-            out.push_str(user);
-            out.push(':');
+        let address = &after[..end];
+        let user_end = address
+            .find([':', '/', '@', '?', '#'])
+            .unwrap_or(address.len());
+        let (user, tail) = address.split_at(user_end);
+        if let Some(password) = tail.strip_prefix(':') {
+            let port = password.trim_start_matches(|c: char| c.is_ascii_digit());
+            let is_port = port.is_empty() || port.starts_with(['/', '?', '#']);
+            if !is_port && let Some(at) = password.rfind('@').filter(|at| *at > 0) {
+                out.push_str(user);
+                out.push(':');
+                out.push_str(REDACTED);
+                rest = &after[user_end + 1 + at..];
+            }
+        } else if tail.starts_with('@') && !matches!(user, "" | "git") {
             out.push_str(REDACTED);
-            rest = &after[user_info.len()..];
+            rest = &after[user_end..];
         }
     }
     out.push_str(rest);
@@ -300,8 +314,7 @@ fn redact_url_passwords(text: &str) -> String {
 }
 
 /// Replaces the value given to a name that says it is a secret: `password=x`, `"api_key": "x"`,
-/// `var token: String = "x"`, `--password x`. Prose stays: a word after `token:` counts only when
-/// it holds a digit, because parsers report an "Unexpected token: ...".
+/// `var token: String = "x"`, `--password x`.
 fn redact_assigned_values(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -311,76 +324,123 @@ fn redact_assigned_values(text: &str) -> String {
             + text[start..]
                 .find(|c| !is_name_char(c))
                 .unwrap_or(text.len() - start);
-        let value = assigned_value(&text[start..end], &text[end..]);
-        let resume = match value {
-            Some((from, to)) => {
-                out.push_str(&text[cursor..end + from]);
+        match assigned_value(&text[..start], &text[start..end], &text[end..]) {
+            Some(value) => {
+                out.push_str(&text[cursor..end + value.start]);
                 out.push_str(REDACTED);
-                end + to
+                cursor = end + value.end;
             }
             None => {
                 out.push_str(&text[cursor..end]);
-                end
+                cursor = end;
             }
-        };
-        cursor = resume;
+        }
     }
     out.push_str(&text[cursor..]);
     out
 }
 
 /// Where the value assigned to `name` lies in the text `after` it; `None` when the name is no
-/// secret's or nothing is assigned to it.
-fn assigned_value(name: &str, after: &str) -> Option<(usize, usize)> {
+/// secret's or nothing is assigned to it. When it is unclear how far a value goes, it goes far:
+/// a hidden word costs less than a published secret.
+fn assigned_value(before: &str, name: &str, after: &str) -> Option<std::ops::Range<usize>> {
     let lower = name.to_lowercase().replace('-', "_");
-    let word = SECRET_NAMES.iter().find(|word| lower.ends_with(*word))?;
+    if !SECRET_NAMES.iter().any(|word| lower.ends_with(word)) {
+        return None;
+    }
     let skip_spaces =
         |at: usize| at + (after[at..].len() - after[at..].trim_start_matches([' ', '\t']).len());
-    // The closing quote of a quoted name, as in JSON.
-    let quoted_name = after.starts_with(['"', '\'']);
-    let mut at = skip_spaces(usize::from(quoted_name));
-    let mut typed = false;
+    // The quote that closes a quoted name, escaped when the JSON is itself inside a string.
+    let mut at = skip_spaces(opening_quote(after).map_or(0, str::len));
+    let is_assignment = |at: usize| after[at..].starts_with('=') && !after[at..].starts_with("==");
+    let mut colon = false;
     if after[at..].starts_with(":=") {
         at += 2;
     } else if after[at..].starts_with(':') {
+        colon = true;
         at += 1;
-        // A declaration: the value stands after the type.
+        // A declaration names the type first. The `=` that pads base64 text follows it directly,
+        // and no quote comes after that one.
         let type_start = skip_spaces(at);
         let type_end = type_start
             + after[type_start..]
                 .find(|c: char| !is_name_char(c))
                 .unwrap_or(after.len() - type_start);
         let equals = skip_spaces(type_end);
-        if type_end > type_start
-            && after[equals..].starts_with('=')
-            && !after[equals..].starts_with("==")
-        {
-            at = equals + 1;
-        } else {
-            typed = true;
+        if type_end > type_start && is_assignment(equals) {
+            let value_start = skip_spaces(equals + 1);
+            let quoted = opening_quote(&after[value_start..]).is_some();
+            if quoted || equals > type_end {
+                if !STRING_TYPES.contains(&&after[type_start..type_end]) {
+                    // Perhaps a type, perhaps the secret: both sides of the `=` go.
+                    let assigned = &after[value_start..];
+                    let end = value_range(assigned).map_or(type_end, |value| {
+                        let closing = opening_quote(assigned)
+                            .filter(|quote| assigned[value.end..].starts_with(*quote))
+                            .map_or(0, str::len);
+                        value_start + value.end + closing
+                    });
+                    return Some(type_start..end);
+                }
+                at = equals + 1;
+            }
         }
-    } else if after[at..].starts_with('=') && !after[at..].starts_with("==") {
+    } else if is_assignment(at) {
         at += 1;
-    } else if !(name.starts_with("--") && at > 0 && !after[at..].starts_with('-')) {
+    } else if !(name.starts_with("--") && at > 0 && !after[at..].starts_with("--")) {
         return None;
     }
     let from = skip_spaces(at);
-    let value = &after[from..];
-    if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-        let inner = &value[1..];
-        let length = inner.find([quote, '\n']).unwrap_or(inner.len());
-        return (length > 0 && !inner.starts_with(REDACTED))
-            .then_some((from + 1, from + 1 + length));
+    let value = value_range(&after[from..])?;
+    // Parsers report an "Unexpected token: end".
+    let parser_message = colon
+        && lower == "token"
+        && !after[from..][value.clone()]
+            .chars()
+            .any(|c| c.is_ascii_digit())
+        && before
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|word| PARSER_WORDS.contains(&word.to_lowercase().as_str()));
+    (!parser_message).then_some(from + value.start..from + value.end)
+}
+
+/// The quote `text` starts with, together with the backslashes that escape it.
+fn opening_quote(text: &str) -> Option<&str> {
+    let slashes = text.len() - text.trim_start_matches('\\').len();
+    text[slashes..]
+        .starts_with(['"', '\''])
+        .then(|| &text[..slashes + 1])
+}
+
+/// The secret at the start of `text`: what stands in quotes, else everything up to a space, up to
+/// the next field of a query, without the punctuation that closes the sentence around it. `None`
+/// when there is none or it is already replaced.
+fn value_range(text: &str) -> Option<std::ops::Range<usize>> {
+    if let Some(quote) = opening_quote(text) {
+        let inner = &text[quote.len()..];
+        let line_end = inner.find('\n').unwrap_or(inner.len());
+        // A quote with one more backslash before it belongs to the value.
+        let length = inner[..line_end]
+            .match_indices(quote)
+            .map(|(at, _)| at)
+            .find(|at| !inner[..*at].ends_with('\\'))
+            .unwrap_or(line_end);
+        let value = &inner[..length];
+        return (!value.is_empty() && value != REDACTED)
+            .then_some(quote.len()..quote.len() + length);
     }
-    let length = value
-        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | ')' | ']' | '"' | '\''))
-        .unwrap_or(value.len());
-    let value = &value[..length];
+    let word = text.split(char::is_whitespace).next().unwrap_or_default();
+    let next_field = word.match_indices('&').map(|(at, _)| at).find(|at| {
+        let field = word[at + 1..].trim_start_matches(is_name_char);
+        field.starts_with('=') && field.len() < word.len() - at - 1
+    });
+    let value = word[..next_field.unwrap_or(word.len())]
+        .trim_end_matches([',', ';', ')', ']', '"', '\'', '\\']);
     let plain = value.is_empty()
-        || value.starts_with(REDACTED)
-        || matches!(value, "true" | "false" | "null" | "String" | "TYPE_STRING")
-        || (typed && *word == "token" && !value.chars().any(|c| c.is_ascii_digit()));
-    (!plain).then_some((from, from + length))
+        || value == REDACTED
+        || matches!(value, "true" | "false" | "null" | "String" | "TYPE_STRING");
+    (!plain).then_some(0..value.len())
 }
 
 /// Replaces the value that follows the word `Bearer`.
@@ -761,9 +821,62 @@ mod tests {
                 "https://me:{redacted}@example.org/x",
             ),
             ("password=\"never closed", "password=\"{redacted}"),
+            // Base64 padding is no assignment, whatever follows it.
+            ("password: aGVsbG8=", "password: {redacted}"),
+            (
+                "password: aGVsbG8= and more",
+                "password: {redacted} and more",
+            ),
+            ("var token: Key = \"abc\"", "var token: {redacted}"),
+            (
+                "var token:String=\"abc\"",
+                "var token:String=\"{redacted}\"",
+            ),
+            // JSON inside a JSON string, and an escaped quote inside a value.
+            (
+                r#"{\"password\":\"hunter2\",\"a\":1}"#,
+                r#"{\"password\":\"{redacted}\",\"a\":1}"#,
+            ),
+            (r#"password="a\"b c" d"#, r#"password="{redacted}" d"#),
+            ("access_token: abcdef", "access_token: {redacted}"),
+            ("token: abcdef", "token: {redacted}"),
+            // The whole value goes, also after what an earlier rule replaced.
+            ("password=a,b;c)d end", "password={redacted} end"),
+            ("(password=hunter2)", "(password={redacted})"),
+            ("password={redacted}$tail", "password={redacted}"),
+            ("password=\"{redacted} tail\"", "password=\"{redacted}\""),
+            ("password=a&b x", "password={redacted} x"),
+            (
+                "https://me:hun/ter#2@example.org/x",
+                "https://me:{redacted}@example.org/x",
+            ),
+            (
+                "https://k9k9@example.org/x",
+                "https://{redacted}@example.org/x",
+            ),
+            (
+                "https://me:123@example.org",
+                "https://me:{redacted}@example.org",
+            ),
         ] {
             assert_eq!(redact_credentials(text), clean, "{text}");
             assert_eq!(redact_credentials(clean), clean, "{clean}");
+        }
+    }
+
+    #[test]
+    fn no_mix_of_marks_stops_the_credential_rule() {
+        const PARTS: &[&str] = &["=", ":", "\\", "\"", "\n", "é", " ", "&a=", "://", "@"];
+        // Every text of five parts: the rule slices by bytes, and must not cut a character.
+        for start in ["token", "token: Key = "] {
+            for mut number in 0..PARTS.len().pow(5) {
+                let mut text = String::from(start);
+                for _ in 0..5 {
+                    text.push_str(PARTS[number % PARTS.len()]);
+                    number /= PARTS.len();
+                }
+                let _ = redact_credentials(&text);
+            }
         }
     }
 
@@ -781,7 +894,8 @@ mod tests {
             "password == \"\" and secret=",
             "max_tokens=5, keyboard: Space, key: E",
             "password: true",
-            "http://127.0.0.1:9080/a",
+            "http://127.0.0.1:9080/a@2x.png",
+            "https://example.org/@someone and ssh://git@example.org/x",
             "godot_set_node_properties",
             "Bearer",
         ] {
