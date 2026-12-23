@@ -3,11 +3,13 @@ use crate::cli_runner::CliRunner;
 use crate::config::Config;
 use crate::error::Result;
 use crate::progress::{self, ProgressSink};
-use crate::protocol::JsonRpcResponse;
+use crate::protocol::{JsonRpcResponse, ToolResult};
 use crate::tools::ToolManager;
 use crate::util::lock;
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -220,7 +222,8 @@ impl McpServer {
         // its entry before it exists.
         let mut running = lock(in_flight);
         let handle = tasks.spawn(async move {
-            let result = progress::with_sink(progress, manager.call_tool(&name, arguments)).await;
+            let call = progress::with_sink(progress, manager.call_tool(&name, arguments));
+            let result = outcome(&name, call).await;
             let payload = serde_json::to_value(result).unwrap_or_else(|err| {
                 json!({
                     "content": [{"type": "text", "text": format!("Internal error: {err}")}],
@@ -232,6 +235,28 @@ impl McpServer {
         });
         running.insert(key, handle);
     }
+}
+
+/// The result of a tool call. A panic in the tool is a bug of this server: the caller is told so
+/// at once, since a request without an answer keeps the client waiting for its own timeout.
+async fn outcome(tool: &str, call: impl Future<Output = ToolResult>) -> ToolResult {
+    let panic = match AssertUnwindSafe(call).catch_unwind().await {
+        Ok(result) => return result,
+        Err(panic) => panic,
+    };
+    let reason = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no reason given");
+    error!("{tool} panicked: {reason}");
+    ToolResult::error(
+        format!("{tool} stopped because of a bug in this server: {reason}"),
+        &[
+            "What the call was changing may be half done: read the state again before repeating it",
+            "Record the call and this message with godot_note_feedback",
+        ],
+    )
 }
 
 fn parse_message(line: &str) -> Incoming {
@@ -296,4 +321,24 @@ async fn write_line(stdout: &mut tokio::io::Stdout, line: &str) -> std::io::Resu
     stdout.write_all(line.as_bytes()).await?;
     stdout.write_all(b"\n").await?;
     stdout.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_call_that_panics_still_gets_an_answer() {
+        async fn broken() -> ToolResult {
+            panic!("a bug in a tool")
+        }
+        let result = outcome("godot_get_version", broken()).await;
+        assert!(result.is_error);
+        let text = serde_json::to_string(&result).expect("JSON");
+        assert!(text.contains("godot_get_version"), "{text}");
+        assert!(text.contains("a bug in a tool"), "{text}");
+
+        let fine = outcome("godot_get_version", async { ToolResult::text("4.8") }).await;
+        assert!(!fine.is_error);
+    }
 }
