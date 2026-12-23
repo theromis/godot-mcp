@@ -1277,6 +1277,136 @@ async fn attach_script_without_an_editor_changes_the_scene_text() {
     }
 }
 
+/// A script runs only on a node of the class it extends, or of a class below it. Another one is
+/// refused with both names, as the editor does it, and the scene file stays as it was.
+#[tokio::test]
+async fn attach_script_without_an_editor_refuses_a_script_that_does_not_fit_the_node() {
+    let project = project_dir();
+    let root = project.path();
+    for (name, body) in [
+        ("mover.gd", "class_name Mover\nextends Node2D\n"),
+        ("by_path.gd", "extends \"res://mover.gd\"\n"),
+        ("by_class.gd", "@icon(\"res://i.svg\")\nextends Mover\n"),
+        ("any_item.gd", "extends CanvasItem\n"),
+        ("data.gd", "extends Resource\n"),
+        ("bare.gd", "var x: int = 1\n"),
+        ("own_type.gd", "extends SomethingOfAnExtension\n"),
+    ] {
+        std::fs::write(root.join(name), body).expect("script");
+    }
+    std::fs::create_dir_all(root.join(".godot")).expect(".godot");
+    std::fs::write(
+        root.join(".godot/global_script_class_cache.cfg"),
+        "list=[{\n\"base\": &\"Node2D\",\n\"class\": &\"Mover\",\n\"icon\": \"\",\n\"is_abstract\": false,\n\"is_tool\": false,\n\"language\": &\"GDScript\",\n\"path\": \"res://mover.gd\"\n}]\n",
+    )
+    .expect("class cache");
+    let scene = root.join("main.tscn");
+    let body = "[gd_scene format=3]\n\n[ext_resource type=\"PackedScene\" path=\"res://part.tscn\" id=\"1\"]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"Panel\" type=\"Control\" parent=\".\"]\n\n[node name=\"Part\" parent=\".\" instance=ExtResource(\"1\")]\n";
+    let cwd = tempfile::tempdir().expect("working dir");
+    let engine = tempfile::tempdir().expect("engine dir");
+    let manager = manager_in(cwd.path(), common::classifying_godot(engine.path()));
+    let (manager, scene) = (&manager, &scene);
+    let attach = |node: &'static str, script: &'static str| async move {
+        std::fs::write(scene, body).expect("scene");
+        manager
+            .clone()
+            .call_tool(
+                "godot_attach_script",
+                json!({"scene_path": "res://main.tscn", "node_path": node,
+                       "script_path": format!("res://{script}"), "project_path": root}),
+            )
+            .await
+    };
+    for (node, script, base, class) in [
+        ("Panel", "mover.gd", "Node2D", "Control"),
+        ("Panel", "by_path.gd", "Node2D", "Control"),
+        ("Panel", "by_class.gd", "Node2D", "Control"),
+        (".", "data.gd", "Resource", "Node2D"),
+        (".", "bare.gd", "RefCounted", "Node2D"),
+    ] {
+        let refused = attach(node, script).await;
+        let said = text(&refused);
+        assert!(refused.is_error, "{script} on {node}: {said}");
+        for part in [script, base, class, "was not changed"] {
+            assert!(said.contains(part), "{script} on {node}: {part}: {said}");
+        }
+        assert_eq!(std::fs::read_to_string(scene).expect("scene"), body);
+    }
+    // The class itself, a class above it, and what cannot be told are attached.
+    for (node, script) in [
+        (".", "mover.gd"),
+        (".", "by_class.gd"),
+        ("Panel", "any_item.gd"),
+        (".", "own_type.gd"),
+        ("Part", "mover.gd"),
+    ] {
+        let attached = attach(node, script).await;
+        assert!(
+            !attached.is_error,
+            "{script} on {node}: {}",
+            text(&attached)
+        );
+        assert_eq!(
+            text(&attached).contains("script_unchecked"),
+            node == "Part" || script == "own_type.gd",
+            "{script} on {node}: {}",
+            text(&attached)
+        );
+    }
+}
+
+/// A script that does not compile is attached, since its class cannot be compared, and the answer
+/// says so with the engine's errors.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn attaching_a_script_that_does_not_compile_reports_its_errors() {
+    let godot = PathBuf::from(std::env::var("GODOT_PATH").expect("set GODOT_PATH"));
+    let project = project_dir();
+    let root = project.path();
+    std::fs::write(root.join("project.godot"), "config_version=5\n").expect("project");
+    std::fs::write(
+        root.join("broken.gd"),
+        "extends Node2D\n\nfunc go() -> void:\n\tvar x: int = \n",
+    )
+    .expect("script");
+    std::fs::write(root.join("fine.gd"), "extends CanvasItem\n").expect("script");
+    std::fs::write(root.join("body.gd"), "extends CharacterBody2D\n").expect("script");
+    std::fs::write(
+        root.join("main.tscn"),
+        "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Sprite2D\"]\n",
+    )
+    .expect("scene");
+    let manager = manager_in(root, godot);
+    let manager = &manager;
+    let attach = |script: &'static str| async move {
+        manager
+            .clone()
+            .call_tool(
+                "godot_attach_script",
+                json!({"scene_path": "res://main.tscn", "script_path": script, "node_path": ".",
+                       "project_path": root}),
+            )
+            .await
+    };
+    let refused = attach("res://body.gd").await;
+    assert!(refused.is_error, "{}", text(&refused));
+    assert!(
+        text(&refused).contains("CharacterBody2D") && text(&refused).contains("Sprite2D"),
+        "{}",
+        text(&refused)
+    );
+    let broken = attach("res://broken.gd").await;
+    assert!(!broken.is_error, "{}", text(&broken));
+    assert!(
+        text(&broken).contains("\"script_problem\"") && text(&broken).contains("broken.gd:4"),
+        "{}",
+        text(&broken)
+    );
+    let fine = attach("res://fine.gd").await;
+    assert!(!fine.is_error, "{}", text(&fine));
+    assert!(!text(&fine).contains("script_problem"), "{}", text(&fine));
+}
+
 /// Attaching another script replaces the first one's resource line; the scene stays whole.
 #[tokio::test]
 async fn replacing_an_attached_script_without_an_editor_keeps_the_scene_whole() {

@@ -8056,3 +8056,92 @@ async fn a_node_another_scene_brings_keeps_its_name() {
         .await
         .expect("remove a node of the inheriting scene");
 }
+
+/// The editor refuses a script made for another class of node, whether it is attached, set as the
+/// `script` property or given to a new node, and says when a script does not compile.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_script_that_does_not_fit_the_node_is_refused() {
+    let files = [
+        (
+            "fit.tscn",
+            "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"Title\" type=\"Label\" parent=\".\"]\n",
+        ),
+        ("body.gd", "extends CharacterBody2D\n"),
+        ("data.gd", "extends Resource\n"),
+        ("item.gd", "extends CanvasItem\n"),
+        (
+            "broken.gd",
+            "extends Label\n\nfunc go() -> void:\n\tvar x: int = \n",
+        ),
+    ];
+    let editor = start_editor_with(None, "", &files, "").await;
+    let bridge = &editor.bridge;
+    let call = |command: &'static str, params: Value| async move {
+        bridge.send_command(command, params).await
+    };
+    call("open_scene", json!({"scene_path": "res://fit.tscn"}))
+        .await
+        .expect("open");
+    for (script, base) in [
+        ("res://body.gd", "CharacterBody2D"),
+        ("res://data.gd", "Resource"),
+    ] {
+        for refused in [
+            call(
+                "attach_script",
+                json!({"node_path": "Title", "script_path": script}),
+            )
+            .await,
+            call(
+                "set_node_properties",
+                json!({"node_path": "Title", "properties": {"script": script}}),
+            )
+            .await,
+            call(
+                "add_node",
+                json!({"parent_node_path": ".", "node_type": "Label", "node_name": "New",
+                       "properties": {"script": script}}),
+            )
+            .await,
+        ] {
+            let said = refused.expect_err("a script that does not fit").to_string();
+            assert!(
+                said.contains(script) && said.contains(base) && said.contains("Label"),
+                "{said}"
+            );
+        }
+    }
+    let title = call(
+        "get_node_properties",
+        json!({"node_path": "Title", "properties": ["script"]}),
+    )
+    .await
+    .expect("title");
+    assert_eq!(title["properties"]["script"]["value"], "null", "{title}");
+
+    let fits = call(
+        "attach_script",
+        json!({"node_path": "Title", "script_path": "res://item.gd"}),
+    )
+    .await
+    .expect("a script of a class above the node's");
+    assert!(fits.get("script_problem").is_none(), "{fits}");
+    for answer in [
+        call(
+            "attach_script",
+            json!({"node_path": "Title", "script_path": "res://broken.gd"}),
+        )
+        .await
+        .expect("attach a broken script"),
+        call(
+            "set_node_properties",
+            json!({"node_path": "Title", "properties": {"script": "res://broken.gd"}}),
+        )
+        .await
+        .expect("set a broken script"),
+    ] {
+        let said = answer["script_problem"].as_str().unwrap_or_default();
+        assert!(said.contains("does not compile"), "{answer}");
+    }
+}

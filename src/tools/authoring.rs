@@ -5,6 +5,8 @@
 //! scene, fall back to writing the file.
 
 use super::editor::LaunchedEditorState;
+use super::headless::ScriptCheck;
+use super::main_loop;
 use super::scene_text;
 use super::shaders::{random_uid, uid_text};
 use super::{EditorChoice, ToolManager, str_arg};
@@ -36,7 +38,7 @@ pub fn catalog() -> Vec<Tool> {
         ).additive_idempotent(),
         tool(
             "godot_attach_script",
-            "Attaches an existing project script to a node in the edited scene (undoable); empty script_path detaches. With scene_path, that scene is opened in the editor first; with no editor, scene_path is required and the .tscn is changed as text (the node must be declared in that file, not inside an instanced scene).",
+            "Attaches an existing project script to a node in the edited scene (undoable); empty script_path detaches. With scene_path, that scene is opened in the editor first; with no editor, scene_path is required and the .tscn is changed as text (the node must be declared in that file, not inside an instanced scene). A script whose base class the node is not is refused; script_problem reports one that does not compile.",
             json!({"node_path": s("Relative to the scene root; . is the root."), "script_path": s("res:// path, or empty to detach."), "scene_path": s("res:// .tscn to change; required without an editor."), "make_editable": super::make_editable_param(), "project_path": s("")}),
             &["node_path"],
         ).destructive_idempotent(),
@@ -512,12 +514,66 @@ async fn attach_script(tools: &ToolManager, args: &Value) -> ToolResult {
     };
     if !matches!(choice, EditorChoice::Host) {
         match editor_attach(tools, args).await {
-            Ok(value) => return editor_answer(&choice, value),
+            Ok(mut value) => {
+                report_script_check(tools, args, &mut value).await;
+                return editor_answer(&choice, value);
+            }
             Err(McpError::BridgeUnavailable(_)) => {}
             Err(error) => return super::bridge_error_result(&error),
         }
     }
     write_attached_script(tools, args).await
+}
+
+/// Adds `script_problem` to the answer of an attach when the attached script does not validate,
+/// and `script_unchecked` when it could not be checked: the node would do nothing in the game.
+async fn report_script_check(tools: &ToolManager, args: &Value, answer: &mut Value) {
+    let Some(script_path) = str_arg(args, "script_path").filter(|path| path.ends_with(".gd"))
+    else {
+        return;
+    };
+    let mut check = json!({"script_path": script_path});
+    if let Some(project) = args.get("project_path") {
+        check["project_path"] = project.clone();
+    }
+    match tools.check_script(&check).await {
+        ScriptCheck::Checked(report) if report.is_error => {
+            answer["script_problem"] = json!(super::message_of(&report));
+        }
+        ScriptCheck::Checked(_) => {}
+        ScriptCheck::NoEngine(report) => {
+            answer["script_unchecked"] = json!(super::message_of(&report));
+        }
+    }
+}
+
+/// How a script and a node's class go together, as far as the files and the engine tell.
+enum Fit {
+    Fits,
+    /// The class the script extends, which the node's class is not.
+    Other(String),
+    Unknown(String),
+}
+
+/// Whether a node of `node_type` can run the script: Godot sets one that extends another class
+/// without a word, and the node then runs no script.
+async fn script_fit(tools: &ToolManager, project: &Path, script: &Path, node_type: &str) -> Fit {
+    let Some(base) = main_loop::native_base(project, script) else {
+        return Fit::Unknown("the class the script extends could not be read from it".to_string());
+    };
+    match tools.cli.class_is_a(node_type, &base).await {
+        Ok(Some(true)) => Fit::Fits,
+        Ok(Some(false)) => Fit::Other(base),
+        Ok(None) if node_type == "instance" => Fit::Unknown(format!(
+            "the node is an instance of another scene, so its class was not compared with {base}, which the script extends"
+        )),
+        Ok(None) => Fit::Unknown(format!(
+            "the engine does not list both {base}, which the script extends, and {node_type}, so they were not compared"
+        )),
+        Err(error) => Fit::Unknown(format!(
+            "whether the script fits a {node_type} was not checked: {error}"
+        )),
+    }
 }
 
 /// Opens `scene_path` in the editor when the call names one, then attaches there.
@@ -629,6 +685,37 @@ async fn write_attached_script(tools: &ToolManager, args: &Value) -> ToolResult 
             );
         }
     };
+    let mut unchecked = None;
+    if let Some(script) = script
+        .as_ref()
+        .filter(|script| script.res_path.ends_with(".gd"))
+    {
+        let file = match resolve_in_project(&project, &script.res_path) {
+            Ok(file) => file,
+            Err(problem) => return ToolResult::error(problem, path_hint),
+        };
+        match script_fit(tools, &project, &file, &edit.node_type).await {
+            Fit::Fits => {}
+            Fit::Unknown(why) => unchecked = Some(why),
+            Fit::Other(base) => {
+                return ToolResult::error(
+                    format!(
+                        "{scene_res} was not changed: {} extends {base}, and {} is a {}, so Godot would not run it there",
+                        script.res_path, edit.node_path, edit.node_type
+                    ),
+                    &[
+                        &format!(
+                            "Attach it to a {base} node, or to one of a class that extends {base}"
+                        ),
+                        &format!(
+                            "Or change the script to extend {} or a class above it",
+                            edit.node_type
+                        ),
+                    ],
+                );
+            }
+        }
+    }
     if edit.changed && write_replacing(&scene_file, &edit.text).is_err() {
         return ToolResult::error(
             format!("Failed to write {scene_res}"),
@@ -651,17 +738,19 @@ async fn write_attached_script(tools: &ToolManager, args: &Value) -> ToolResult 
         ),
         (None, false) => format!("{} has no script; nothing was written.", edit.node_path),
     };
-    ToolResult::text(
-        serde_json::to_string_pretty(&json!({
-            "scene_path": scene_res,
-            "node_path": edit.node_path,
-            "script_path": script_path.unwrap_or_default(),
-            "changed": edit.changed,
-            "written_as_text": true,
-            "note": note,
-        }))
-        .unwrap_or_default(),
-    )
+    let mut answer = json!({
+        "scene_path": scene_res,
+        "node_path": edit.node_path,
+        "script_path": script_path.unwrap_or_default(),
+        "changed": edit.changed,
+        "written_as_text": true,
+        "note": note,
+    });
+    report_script_check(tools, args, &mut answer).await;
+    if let Some(why) = unchecked {
+        answer["script_unchecked"] = json!(why);
+    }
+    ToolResult::text(serde_json::to_string_pretty(&answer).unwrap_or_default())
 }
 
 /// Replaces `file` through a temporary file next to it, so a reader never sees half of it.

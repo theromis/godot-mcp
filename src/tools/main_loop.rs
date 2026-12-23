@@ -60,6 +60,25 @@ pub(super) fn main_loop_problem(project: &Path, script: &Path) -> Option<String>
     None
 }
 
+/// The class at the end of the script's chain of bases, `RefCounted` for a script without
+/// `extends`. It is the engine's class when the project's class list knows every class in the
+/// chain; `None` when the chain cannot be followed.
+pub(super) fn native_base(project: &Path, script: &Path) -> Option<String> {
+    let mut current = script.to_path_buf();
+    for _ in 0..MAX_BASE_DEPTH {
+        match declared_base(&std::fs::read_to_string(&current).ok()?) {
+            Base::Unclear => return None,
+            Base::Missing => return Some("RefCounted".to_string()),
+            Base::Class(name) => match global_class_script(project, &name) {
+                Some(next) => current = next,
+                None => return Some(name),
+            },
+            Base::Path(path) => current = extends_path(project, &current, &path)?,
+        }
+    }
+    None
+}
+
 fn refusal(project: &Path, chain: &[String], named_class: bool) -> String {
     let mut text = format!(
         "{}, not SceneTree or MainLoop. godot -s runs only a script that extends SceneTree or MainLoop; Godot would print an error and exit with code 0 without running this one, so it was not started.",

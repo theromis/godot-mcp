@@ -1230,6 +1230,8 @@ func add_node(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void:
         "class": new_node.get_class(),
         "path": String(root.get_path_to(new_node))
     }
+    if converted.has("script"):
+        report_script_problem(answer, converted["script"] as Script)
     if created.has("path"):
         answer["scene"] = created["path"]
     if not applied.is_empty():
@@ -1435,6 +1437,22 @@ func checked_node_reference(info: Dictionary, result: Dictionary) -> Dictionary:
         kind = String(script.get_global_name())
     return {"error": "the node '%s' is a %s, not a %s" % [String(node.name), kind, " or ".join(wanted)]}
 
+## Why a node cannot run the script, or "": Godot sets a script made for another class without a
+## word, and the node then runs none. A script that does not compile has no class to compare; see
+## script_problem.
+func script_misfit(node: Node, script: Script) -> String:
+    var base: StringName = script.get_instance_base_type() if script != null else &""
+    if base == &"" or ClassDB.is_parent_class(node.get_class(), base):
+        return ""
+    return "%s extends %s, and this node is a %s, so Godot would not run it here. Use a node that is a %s, or make the script extend %s or a class above it" % [
+        script.resource_path, base, node.get_class(), base, node.get_class()]
+
+## Adds script_problem to the answer when the script the node was given does not compile.
+func report_script_problem(answer: Dictionary, script: Script) -> void:
+    if script != null and script.get_instance_base_type() == &"":
+        var advice: String = "check it with godot_validate_script" if script is GDScript else "build the project's C# solution"
+        answer["script_problem"] = "%s does not compile, so the node runs no script and nothing says whether it fits a node of this class; %s" % [script.resource_path, advice]
+
 const META_PREFIX: String = "metadata/"
 
 ## The value of a metadata entry the node does not have yet: the JSON value as it is, except that
@@ -1508,6 +1526,10 @@ func convert_properties(target_node: Node, properties: Dictionary, root: Node, p
                 result = checked_node_reference(known[prop_name], result)
         else:
             result = PropertyValues.convert_property_value(known[prop_name], properties[key])
+            if prop_name == "script" and not result.has("error"):
+                var misfit: String = script_misfit(target_node, result["value"] as Script)
+                if not misfit.is_empty():
+                    result = {"error": misfit}
         if result.has("error"):
             problems.append("%s: %s" % [prop_name, result["error"]])
         else:
@@ -1658,6 +1680,8 @@ func set_node_properties(peer: WebSocketPeer, cmd_id: String, params: Dictionary
         applied[prop_name] = describe_value((step[0] as Object).get(step[1]))
     mark_scene_dirty()
     var answer: Dictionary = {"updated": true, "node_path": node_path, "applied": applied}
+    if converted.has("script"):
+        report_script_problem(answer, converted["script"] as Script)
     if rename != null:
         answer["node_path"] = String(root.get_path_to(target_node))
         rename.call("report", answer)
@@ -2163,6 +2187,10 @@ func attach_script(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> v
         if script == null:
             send_error(peer, cmd_id, "File is not a script: " + script_path)
             return
+        var misfit: String = script_misfit(target, script)
+        if not misfit.is_empty():
+            send_error(peer, cmd_id, "The script was not attached: " + misfit)
+            return
     if undo_redo != null:
         undo_redo.create_action("Attach Script", UndoRedo.MERGE_DISABLE, root)
         undo_redo.add_do_property(target, "script", script)
@@ -2174,6 +2202,7 @@ func attach_script(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> v
         target.set_script(script)
     mark_scene_dirty()
     var answer: Dictionary = {"node_path": node_path, "script_path": script_path}
+    report_script_problem(answer, script)
     if not locked.is_empty():
         answer["made_editable"] = editable_paths(root, locked)
     send_success(peer, cmd_id, answer)

@@ -212,7 +212,9 @@ func _init() -> void:
 \tvar scene: PackedStringArray = PackedStringArray()
 \tvar resource: PackedStringArray = PackedStringArray()
 \tvar other: PackedStringArray = PackedStringArray()
+\tvar parents: Dictionary = {}
 \tfor name: String in ClassDB.get_class_list():
+\t\tparents[name] = String(ClassDB.get_parent_class(name))
 \t\tvar made: bool = ClassDB.can_instantiate(name)
 \t\tif made and ClassDB.is_parent_class(name, \"Node\"):
 \t\t\tscene.append(name)
@@ -220,7 +222,7 @@ func _init() -> void:
 \t\t\tresource.append(name)
 \t\telse:
 \t\t\tother.append(name)
-\tprint(\"GODOT_MCP_CLASSES=\", JSON.stringify({\"scene\": scene, \"resource\": resource, \"other\": other}))
+\tprint(\"GODOT_MCP_CLASSES=\", JSON.stringify({\"scene\": scene, \"resource\": resource, \"other\": other, \"parents\": parents}))
 \tquit()
 ";
 
@@ -283,6 +285,9 @@ struct ClassTable {
     scene: std::collections::HashSet<String>,
     resource: std::collections::HashSet<String>,
     other: std::collections::HashSet<String>,
+    /// Every class with the class it extends; "" for `Object`.
+    #[serde(default)]
+    parents: std::collections::HashMap<String, String>,
 }
 
 impl ClassTable {
@@ -296,6 +301,25 @@ impl ClassTable {
         } else {
             ClassKind::Unknown
         }
+    }
+
+    /// Whether `class` is `base` or extends it; `None` when the engine lists one of them not.
+    fn is_a(&self, class: &str, base: &str) -> Option<bool> {
+        if !self.parents.contains_key(base) {
+            return None;
+        }
+        let mut current = self.parents.get_key_value(class)?.0;
+        // A class has far fewer ancestors than there are classes; a loop ends here.
+        for _ in 0..self.parents.len() {
+            if current == base {
+                return Some(true);
+            }
+            match self.parents.get(current) {
+                Some(parent) if !parent.is_empty() => current = parent,
+                _ => return Some(false),
+            }
+        }
+        None
     }
 }
 
@@ -930,6 +954,12 @@ impl CliRunner {
             )));
         }
         Ok(self.class_table().await?.kind(class))
+    }
+
+    /// Whether the built-in class `class` is `base` or extends it, from the same list as
+    /// [`Self::class_kind`]; `None` when the engine does not have one of them.
+    pub async fn class_is_a(&self, class: &str, base: &str) -> Result<Option<bool>> {
+        Ok(self.class_table().await?.is_a(class, base))
     }
 
     async fn class_table(&self) -> Result<Arc<ClassTable>> {
