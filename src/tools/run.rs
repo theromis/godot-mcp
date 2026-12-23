@@ -210,8 +210,13 @@ impl ToolManager {
             Ok(result) => {
                 return with_notice(
                     ToolResult::text(format!(
-                        "Project running via live editor:\n{}",
-                        serde_json::to_string_pretty(&result).unwrap_or_default()
+                        "Project running via live editor:\n{}{}",
+                        serde_json::to_string_pretty(&result).unwrap_or_default(),
+                        if string_list(args.get("breakpoints")).is_empty() {
+                            ""
+                        } else {
+                            "\nWARNING: the breakpoints were not set: the editor's Play mode uses its own. Pass mode \"process\" to stop at them."
+                        }
                     )),
                     &notice,
                 );
@@ -273,7 +278,13 @@ impl ToolManager {
                 }
             }
         }
-        let notice = self.import_notice(&path).await;
+        let mut notice = self.import_notice(&path).await;
+        for warning in breakpoints
+            .iter()
+            .filter_map(|spec| game::breakpoint_warning(&path, spec))
+        {
+            notice.push_str(&format!("\nWARNING: {warning}"));
+        }
         self.gates.settle(&path).await;
         match self
             .games

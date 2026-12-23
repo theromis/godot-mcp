@@ -11870,3 +11870,75 @@ async fn a_value_outside_a_limit_is_refused_and_not_replaced() {
         );
     }
 }
+
+/// The run would never stop there, and the caller would not know why.
+#[tokio::test]
+async fn a_run_started_with_a_breakpoint_that_cannot_stop_it_says_so() {
+    let project = common::runnable_project_dir();
+    std::fs::write(
+        project.path().join("walker.gd"),
+        "extends Node\n\nfunc _ready() -> void:\n\t# go\n\tprint(1)\n",
+    )
+    .expect("walker.gd");
+    let tools = tempfile::tempdir().expect("tools dir");
+    let manager = manager_in(project.path(), common::sleeping_godot(tools.path()));
+    let start = |breakpoints: Value| {
+        let manager = manager.clone();
+        let path = project.path().to_path_buf();
+        async move {
+            let started = manager
+                .clone()
+                .call_tool(
+                    "godot_run_project",
+                    json!({"mode": "process", "headless": true, "project_path": path,
+                           "breakpoints": breakpoints}),
+                )
+                .await;
+            let _ = manager.call_tool("godot_stop_project", json!({})).await;
+            assert!(!started.is_error, "{}", text(&started));
+            text(&started)
+        }
+    };
+    let warned = start(json!([
+        "res://gone.gd:3",
+        "res://walker.gd:99",
+        "res://walker.gd:2",
+        "res://walker.gd:4",
+        "res://walker.gd:5"
+    ]))
+    .await;
+    for said in [
+        "res://gone.gd:3 cannot stop the game: the project has no such file",
+        "res://walker.gd:99 cannot stop the game: the file has 5 lines",
+        "res://walker.gd:2 cannot stop the game: the line is empty",
+        "res://walker.gd:4 cannot stop the game: the line is a comment",
+    ] {
+        assert!(warned.contains(said), "{said}: {warned}");
+    }
+    assert!(!warned.contains("walker.gd:5"), "{warned}");
+    let quiet = start(json!(["res://walker.gd:5"])).await;
+    assert!(!quiet.contains("cannot stop"), "{quiet}");
+}
+
+/// The editor's Play mode takes no breakpoints from this server.
+#[tokio::test]
+async fn breakpoints_that_the_play_mode_ignores_are_named() {
+    let bridge = common::MockBridge::start(|command| match command["type"].as_str() {
+        Some("run_project") => common::Reply::Ok(json!({"running": true})),
+        _ => common::Reply::Ok(json!({})),
+    })
+    .await;
+    let manager = editor_manager(&bridge);
+    let played = manager
+        .call_tool(
+            "godot_run_project",
+            json!({"breakpoints": ["res://walker.gd:5"]}),
+        )
+        .await;
+    assert!(!played.is_error, "{}", text(&played));
+    assert!(
+        text(&played).contains("breakpoints were not set"),
+        "{}",
+        text(&played)
+    );
+}

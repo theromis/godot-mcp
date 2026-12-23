@@ -5,6 +5,7 @@ use crate::error::McpError;
 use crate::protocol::ToolResult;
 use crate::tools::{ToolManager, str_arg};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::time::Duration;
 
 pub(super) async fn breakpoints(tools: &ToolManager, args: &Value) -> ToolResult {
@@ -42,10 +43,17 @@ pub(super) async fn breakpoints(tools: &ToolManager, args: &Value) -> ToolResult
                     &["Use res://script.gd:LINE"],
                 );
             };
+            let was_set = debug.list_breakpoints().contains(&format!("{file}:{line}"));
             if let Err(error) = debug.set_breakpoint(&file, line, action == "add") {
                 return runtime_error(&error);
             }
-            Ok(json!({"breakpoints": debug.list_breakpoints()}))
+            let mut answer = json!({"breakpoints": debug.list_breakpoints()});
+            if action == "remove" {
+                answer["was_set"] = json!(was_set);
+            } else if let Some(warning) = breakpoint_warning(run.project(), spec) {
+                answer["warning"] = json!(warning);
+            }
+            Ok(answer)
         }
         other => {
             return ToolResult::error(
@@ -77,6 +85,34 @@ pub(in crate::tools) fn check_breakpoint(spec: &str) -> Result<(), ToolResult> {
         ));
     }
     Ok(())
+}
+
+/// Why a breakpoint at a valid location cannot stop the game, as far as the file itself shows: the
+/// file is missing, the line is past its end, or no statement can start on it. Godot accepts such a
+/// breakpoint and says nothing. A script stored inside a scene (`scene.tscn::id`) is not looked at.
+pub(in crate::tools) fn breakpoint_warning(project: &Path, spec: &str) -> Option<String> {
+    let (file, line) = crate::godot::split_breakpoint(spec)?;
+    if file.contains("::") {
+        return None;
+    }
+    let path = crate::paths::resolve_in_project(project, &file).ok()?;
+    let problem = match std::fs::read(&path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let index = usize::try_from(line).ok()?.checked_sub(1)?;
+            match text.lines().nth(index).map(str::trim) {
+                None => format!("the file has {} lines", text.lines().count()),
+                Some("") => "the line is empty".to_string(),
+                Some(code) if code.starts_with('#') => "the line is a comment".to_string(),
+                Some(_) => return None,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            "the project has no such file".to_string()
+        }
+        Err(_) => return None,
+    };
+    Some(format!("{spec} cannot stop the game: {problem}"))
 }
 
 pub(super) async fn debug_control(tools: &ToolManager, args: &Value) -> ToolResult {

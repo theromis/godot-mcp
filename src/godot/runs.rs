@@ -566,6 +566,11 @@ impl Run {
         &self.id
     }
 
+    /// The folder of the project the run plays.
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+
     pub fn debug_ctl(&self) -> &DebugCtl {
         &self.debug
     }

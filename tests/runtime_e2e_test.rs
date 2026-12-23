@@ -807,6 +807,39 @@ async fn running_game_accepts_input_and_can_be_inspected() {
     )
     .await;
     assert!(!armed.is_error, "{}", text_of(&armed));
+    assert!(
+        json_of(&armed).get("warning").is_none(),
+        "{}",
+        text_of(&armed)
+    );
+    let past_the_end = "res://scripts/probe.gd:9999";
+    let hopeless = call(
+        &tools,
+        "godot_debug_breakpoints",
+        json!({"run_id": run_id, "action": "add", "breakpoint": past_the_end}),
+    )
+    .await;
+    let warning = json_of(&hopeless)["warning"].to_string();
+    assert!(
+        warning.contains("cannot stop the game"),
+        "{}",
+        text_of(&hopeless)
+    );
+    for was_set in [true, false] {
+        let removed = call(
+            &tools,
+            "godot_debug_breakpoints",
+            json!({"run_id": run_id, "action": "remove", "breakpoint": past_the_end}),
+        )
+        .await;
+        assert!(!removed.is_error, "{}", text_of(&removed));
+        assert_eq!(
+            json_of(&removed)["was_set"],
+            was_set,
+            "{}",
+            text_of(&removed)
+        );
+    }
     let mut hit = Value::Null;
     for _ in 0..40 {
         let state = call(&tools, "godot_debug_state", json!({"run_id": run_id})).await;

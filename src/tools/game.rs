@@ -23,7 +23,7 @@ use crate::bridge_protocol::UNKNOWN_COMMAND;
 use crate::error::McpError;
 use crate::protocol::ToolResult;
 pub use catalog::catalog;
-pub(in crate::tools) use debug::check_breakpoint;
+pub(in crate::tools) use debug::{breakpoint_warning, check_breakpoint};
 use debug::{breakpoints, debug_control, debug_state};
 use input::game_input;
 use probe::probe;
