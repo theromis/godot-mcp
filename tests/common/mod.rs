@@ -208,6 +208,47 @@ sleep 8
     }
 }
 
+/// A stand-in for the Godot executable that adds a line to the returned file about every second
+/// (Windows) or fifth of a second (Unix) for as long as it runs. It ends on its own after half a
+/// minute, so that a test which finds it still running leaves nothing behind.
+pub fn beating_godot(dir: &Path) -> (PathBuf, PathBuf) {
+    let record = dir.join("beats.txt");
+    #[cfg(windows)]
+    {
+        let path = dir.join("beating_godot.bat");
+        std::fs::write(
+            &path,
+            format!(
+                "@echo off\r\nfor /L %%i in (1,1,30) do (\r\necho alive>> \"{}\"\r\nping -n 2 127.0.0.1 > nul\r\n)\r\n",
+                record.display()
+            ),
+        )
+        .expect("write beating godot");
+        (path, record)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("beating_godot.sh");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\ni=0\nwhile [ -e \"$0\" ] && [ $i -lt 150 ]; do\n  echo alive >> '{}'\n  sleep 0.2\n  i=$((i + 1))\ndone\n",
+                record.display()
+            ),
+        )
+        .expect("write beating godot");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod beating godot");
+        (path, record)
+    }
+}
+
+/// How many lines the stand-in of `beating_godot` has written so far.
+pub fn beats(record: &Path) -> usize {
+    std::fs::read_to_string(record).map_or(0, |text| text.lines().count())
+}
+
 /// A stand-in for the Godot executable that prints a line, waits, prints another and exits.
 pub fn slowly_printing_godot(dir: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -415,7 +456,7 @@ pub fn is_tool_error(response: &Value) -> bool {
 
 /// An MCP client talking to a freshly spawned `godot-mcp` process over stdio.
 pub struct Session {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     next_id: u64,
@@ -506,7 +547,7 @@ impl Session {
         let stdin = child.stdin.take().expect("child stdin");
         let stdout = BufReader::new(child.stdout.take().expect("child stdout")).lines();
         let mut session = Self {
-            _child: child,
+            child,
             stdin,
             stdout,
             next_id: 1,
@@ -523,6 +564,12 @@ impl Session {
     /// The working directory of a server started with `start` or `start_with_env`.
     pub fn workdir(&self) -> &Path {
         self._cwd.path()
+    }
+
+    /// Ends the server as a client that does not wait for it does, and as a crash would: with
+    /// SIGKILL (`TerminateProcess` on Windows), after which none of its code runs.
+    pub async fn kill(&mut self) {
+        self.child.kill().await.expect("kill godot-mcp");
     }
 
     pub async fn send_raw(&mut self, line: &str) {

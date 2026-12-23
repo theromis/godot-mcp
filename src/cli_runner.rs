@@ -2521,7 +2521,7 @@ fn error_location(line: &str) -> Option<(String, u32)> {
 /// is no child's group: `kill(0)` would signal the server's own process group and `kill(-1)`
 /// every process of the user.
 #[cfg(unix)]
-fn child_group(pid: u32) -> Option<libc::pid_t> {
+pub(crate) fn child_group(pid: u32) -> Option<libc::pid_t> {
     libc::pid_t::try_from(pid).ok().filter(|group| *group > 1)
 }
 

@@ -15,6 +15,7 @@ pub mod progress;
 pub mod protocol;
 pub mod replies;
 pub mod server;
+pub mod tied_child;
 pub mod tools;
 pub mod util;
 pub mod validation;

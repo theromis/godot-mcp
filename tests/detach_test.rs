@@ -1,11 +1,14 @@
-//! A process launched for the user (editor, game) must not stay tied to the MCP server.
+//! A process launched for the user (editor, game) must not stay tied to the MCP server, and an
+//! editor the server started for its own use must not outlive it.
 
 mod common;
 
-use common::{free_port, project_dir, sleeping_godot, tool_text};
+use common::{
+    Session, beating_godot, beats, free_port, project_dir, sleeping_godot, tool_text, wait_for_file,
+};
 use serde_json::{Value, json};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -65,4 +68,69 @@ async fn launched_process_does_not_hold_the_servers_stderr_open() {
         closed.is_ok(),
         "the launched process still holds the server's stderr open"
     );
+}
+
+/// The editor behind the `godot_code_*` tools belongs to the server: nobody else sees it, so nobody
+/// else would close it. A signal ends the server without running any of its code, and the editor
+/// has to end all the same. Here it is still starting: the stand-in opens no language server.
+#[tokio::test]
+async fn a_private_editor_ends_with_a_killed_server() {
+    let project = project_dir();
+    std::fs::write(project.path().join("a.gd"), "extends Node\n").expect("write script");
+    let (godot, record) = beating_godot(project.path());
+    let lsp_port = free_port().to_string();
+    let mut server =
+        Session::start_with_env(free_port(), &godot, &[("GODOT_MCP_LSP_PORT", &lsp_port)]).await;
+    server
+        .send(&json!({"jsonrpc": "2.0", "id": 900, "method": "tools/call",
+            "params": {"name": "godot_code_diagnostics",
+                       "arguments": {"project_path": project.path(), "script_path": "res://a.gd"}}}))
+        .await;
+    wait_for_file(&record).await;
+
+    server.kill().await;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut seen = (beats(&record), Instant::now());
+    while seen.1.elapsed() < Duration::from_secs(3) {
+        assert!(
+            Instant::now() < deadline,
+            "the private editor still runs after its server was killed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let count = beats(&record);
+        if count != seen.0 {
+            seen = (count, Instant::now());
+        }
+    }
+}
+
+/// The other side of the same rule: an editor opened for the person may hold unsaved work, so
+/// it goes on whatever happens to the server.
+#[tokio::test]
+async fn a_launched_editor_outlives_a_killed_server() {
+    let project = project_dir();
+    let (godot, record) = beating_godot(project.path());
+    let mut server = Session::start(free_port(), &godot).await;
+    let reply = server
+        .call_tool(
+            "godot_launch_editor",
+            json!({"project_path": project.path()}),
+            Duration::from_secs(60),
+        )
+        .await;
+    assert!(tool_text(&reply).contains("launched"), "{reply}");
+    wait_for_file(&record).await;
+
+    server.kill().await;
+
+    let before = beats(&record);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while beats(&record) < before + 3 {
+        assert!(
+            Instant::now() < deadline,
+            "the launched editor ended with the server"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
