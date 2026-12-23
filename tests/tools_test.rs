@@ -11987,3 +11987,58 @@ async fn a_script_whose_class_other_scripts_name_is_not_deleted_without_force() 
     let both = delete(json!(["res://stats.gd", "res://hero.gd"])).await;
     assert!(!both.is_error, "{}", text(&both));
 }
+
+/// An editor on the server's port may hold another project than the one the server works in; a
+/// scene tool then edits that one, and the caller should see it.
+#[tokio::test]
+async fn a_scene_tool_says_when_the_editor_holds_another_project() {
+    let (mine, other) = (project_dir(), project_dir());
+    let shown = |dir: &tempfile::TempDir| dir.path().to_string_lossy().replace('\\', "/");
+    for (open, differs) in [(&other, true), (&mine, false)] {
+        let dir = shown(open);
+        let bridge = common::MockBridge::start(move |command| match command["type"].as_str() {
+            Some("get_project_info") => common::Reply::Ok(json!({"project_dir": dir})),
+            Some("remove_node") => common::Reply::ErrCode("NOT_FOUND", "Node not found".into()),
+            _ => common::Reply::Ok(json!({"path": "Intruder"})),
+        })
+        .await;
+        let tools = Arc::new(
+            ToolManager::new(
+                BridgeClient::new(bridge.port),
+                CliRunner::new(PathBuf::from("unused-godot")),
+            )
+            .with_working_dir(mine.path().to_path_buf()),
+        );
+        let ask = |tool: &'static str, args: Value| Arc::clone(&tools).call_tool(tool, args);
+        let added = ask(
+            "godot_add_node",
+            json!({"node_type": "Node", "node_name": "Intruder"}),
+        )
+        .await;
+        assert!(!added.is_error, "{}", text(&added));
+        let note = script_answer(&added)["other_project"].to_string();
+        assert_eq!(note.contains(&shown(&other)), differs, "{}", text(&added));
+        assert_eq!(note.contains(&shown(&mine)), differs, "{}", text(&added));
+        let failed = ask("godot_remove_node", json!({"node_path": "Gone"})).await;
+        assert!(failed.is_error, "{}", text(&failed));
+        assert_eq!(
+            text(&failed).contains(&shown(&other)),
+            differs,
+            "{}",
+            text(&failed)
+        );
+        // A tool of the running game has nothing to do with it.
+        let status = ask("godot_get_run_status", json!({})).await;
+        assert!(
+            !text(&status).contains("other_project"),
+            "{}",
+            text(&status)
+        );
+        let infos = bridge
+            .received()
+            .iter()
+            .filter(|command| command["type"] == "get_project_info")
+            .count();
+        assert_eq!(infos, 1, "the project is asked for once per connection");
+    }
+}

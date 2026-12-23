@@ -400,6 +400,37 @@ const NOT_FLAGGED: &[&str] = &[
     "godot_get_version",
 ];
 
+/// The addon and the project of a connected editor.
+#[derive(Clone, Debug)]
+pub(super) struct ConnectedEditor {
+    pub loaded: Loaded,
+    pub project_dir: Option<PathBuf>,
+}
+
+/// The addon and the project of the editor behind the open bridge connection. Asked for once per
+/// connection; `None` when none is open or the editor does not say.
+pub(super) async fn connected_editor(tools: &ToolManager) -> Option<ConnectedEditor> {
+    let generation = tools.bridge.open_connection()?;
+    let known = lock(&tools.connected_editor)
+        .as_ref()
+        .filter(|(seen, _)| *seen == generation)
+        .map(|(_, editor)| editor.clone());
+    if known.is_some() {
+        return known;
+    }
+    let info = tools
+        .bridge
+        .send_command("get_project_info", json!({}))
+        .await
+        .ok()?;
+    let editor = ConnectedEditor {
+        loaded: Loaded::from_info(&info),
+        project_dir: str_arg(&info, "project_dir").map(PathBuf::from),
+    };
+    *lock(&tools.connected_editor) = Some((generation, editor.clone()));
+    Some(editor)
+}
+
 /// A failed call while the editor runs an addon of this server's version but of another build
 /// (a `-dev` version stays the same while the addon changes): the editor answered with code
 /// this server was not made for, so the error gets that said, with the update call. The editor's
@@ -412,34 +443,15 @@ pub(super) async fn flag_other_build(
     if !result.is_error || NOT_FLAGGED.contains(&tool) {
         return result;
     }
-    let Some(generation) = tools.bridge.open_connection() else {
+    let Some(editor) = connected_editor(tools).await else {
         return result;
     };
-    let known = lock(&tools.loaded_addon)
-        .as_ref()
-        .filter(|(seen, _)| *seen == generation)
-        .map(|(_, loaded)| loaded.clone());
-    let (loaded, dir) = match known {
-        Some(loaded) => (loaded, None),
-        None => {
-            let Ok(info) = tools
-                .bridge
-                .send_command("get_project_info", json!({}))
-                .await
-            else {
-                return result;
-            };
-            let loaded = Loaded::from_info(&info);
-            *lock(&tools.loaded_addon) = Some((generation, loaded.clone()));
-            (loaded, str_arg(&info, "project_dir").map(PathBuf::from))
-        }
-    };
-    if !loaded.is_other_build() {
+    if !editor.loaded.is_other_build() {
         return result;
     }
     let note = format!(
         "\n\nNote: the editor runs Godot MCP addon {SERVER_VERSION} of another build than this server's (same version, other scripts), so this answer may come from older addon code. {}, then call again.",
-        update_hint(dir.as_deref())
+        update_hint(editor.project_dir.as_deref())
     );
     if let Some(ToolContent::Text { text }) = result.content.first_mut() {
         text.push_str(&note);

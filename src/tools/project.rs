@@ -4,7 +4,7 @@
 use super::{ToolManager, bridge_error_result, str_arg};
 use crate::error::McpError;
 use crate::paths::{ensure_project_dir, find_project, same_directory};
-use crate::protocol::ToolResult;
+use crate::protocol::{ToolContent, ToolResult};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -44,7 +44,72 @@ pub(super) struct ResolvedProject {
     pub(super) from_editor: bool,
 }
 
+/// Tools that work in whatever project the connected editor has open.
+const IN_EDITOR_PROJECT: &[&str] = &[
+    "godot_get_scene_tree",
+    "godot_get_open_scenes",
+    "godot_add_node",
+    "godot_remove_node",
+    "godot_get_node_properties",
+    "godot_set_node_properties",
+    "godot_capture_viewport",
+    "godot_open_scene",
+    "godot_save_scene",
+    "godot_connect_signal",
+    "godot_list_signals",
+    "godot_get_input_map",
+    "godot_edit_input_action",
+];
+
 impl ToolManager {
+    /// Says in the answer of an editor tool that the editor holds another project than the one
+    /// this server works in. Without a project of its own the server has nothing to compare.
+    pub(super) async fn flag_other_project(
+        &self,
+        tool: &str,
+        mut result: ToolResult,
+    ) -> ToolResult {
+        if !IN_EDITOR_PROJECT.contains(&tool) {
+            return result;
+        }
+        let Some(own) = self
+            .working_dir
+            .as_deref()
+            .and_then(|dir| find_project(dir).ok())
+        else {
+            return result;
+        };
+        let Some(open) = super::addon_update::connected_editor(self)
+            .await
+            .and_then(|editor| editor.project_dir)
+        else {
+            return result;
+        };
+        if same_directory(&own, &open) {
+            return result;
+        }
+        let note = format!(
+            "The editor has {} open, not this server's project {}: scene and input tools act there",
+            open.display(),
+            own.display().to_string().replace('\\', "/")
+        );
+        let Some(ToolContent::Text { text }) = result
+            .content
+            .iter_mut()
+            .find(|part| matches!(part, ToolContent::Text { .. }))
+        else {
+            return result;
+        };
+        match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(mut answer)) if !result.is_error => {
+                answer.insert("other_project".into(), json!(note));
+                *text = serde_json::to_string_pretty(&answer).unwrap_or_default();
+            }
+            _ => text.push_str(&format!("\n\nNote: {note}.")),
+        }
+        result
+    }
+
     /// Decides whether a live-first call goes to the connected editor (TL-10).
     ///
     /// A call that names a `project_path` goes to the editor only when the editor has that

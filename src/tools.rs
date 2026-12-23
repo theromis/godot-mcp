@@ -63,7 +63,8 @@ pub struct ToolManager {
     gates: project_gate::ProjectGates,
     /// The addon the editor of one bridge connection loaded, by the connection's number: read
     /// once per connection, when a call first fails.
-    loaded_addon: StdMutex<Option<(u64, addon_update::Loaded)>>,
+    /// What the editor behind a bridge connection said about itself, with the connection's number.
+    connected_editor: StdMutex<Option<(u64, addon_update::ConnectedEditor)>>,
     /// The folder outside the project that Movie Maker recordings may go to, set by the person.
     movie_dir: Option<PathBuf>,
     /// The Godot editor executables besides `GODOT_PATH` that `godot_export_project` may run,
@@ -86,7 +87,7 @@ impl ToolManager {
             lsp: LspHub::new(godot),
             editors: editor::LaunchedEditors::default(),
             gates: project_gate::ProjectGates::default(),
-            loaded_addon: StdMutex::default(),
+            connected_editor: StdMutex::default(),
             movie_dir: None,
             godot_paths: Vec::new(),
             editor_connect_wait: editor::EDITOR_CONNECT_WAIT,
@@ -207,6 +208,7 @@ impl ToolManager {
         };
         let result = addon_update::explain_unknown_command(&self, name, result).await;
         let result = addon_update::flag_other_build(&self, name, result).await;
+        let result = self.flag_other_project(name, result).await;
         self.observe(name, &result, EvidenceKind::Error);
         result
     }
