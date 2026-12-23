@@ -857,6 +857,14 @@ async fn running_game_accepts_input_and_can_be_inspected() {
             .contains("_process")),
         "breakpoint did not stop in _process: {hit}"
     );
+    // The debugger's loop still serves what needs no frame.
+    let read = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": ".", "properties": ["hits"]}),
+    )
+    .await;
+    assert!(!read.is_error, "{}", text_of(&read));
     let resumed = call(
         &tools,
         "godot_debug_control",
@@ -1962,7 +1970,21 @@ async fn a_silent_game_is_described_by_what_it_is_doing() {
     )
     .await;
     let took = asked.elapsed();
-    let (later, waited) = read(&tools, &run_id).await;
+    // The stopped game still answers a read; what needs frames is refused at once.
+    let held = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "."}),
+    )
+    .await;
+    let asked = std::time::Instant::now();
+    let later = call(
+        &tools,
+        "godot_game_wait",
+        json!({"run_id": run_id, "frames": 5}),
+    )
+    .await;
+    let waited = asked.elapsed();
     let _ = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
     let said = text_of(&raised);
     assert!(raised.is_error, "{said}");
@@ -1973,6 +1995,8 @@ async fn a_silent_game_is_described_by_what_it_is_doing() {
         took < std::time::Duration::from_secs(12),
         "{took:?}: {said}"
     );
+    assert!(!held.is_error, "{}", text_of(&held));
+    let later = text_of(&later);
     assert!(later.contains("stopped in the debugger"), "{later}");
     assert!(
         waited < std::time::Duration::from_secs(8),

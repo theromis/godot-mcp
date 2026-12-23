@@ -26,6 +26,18 @@ use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+/// The requests a game stopped in the debugger still answers: the debugger's loop hands them to the
+/// runtime, and they need no frame to pass. The others would wait there and act later, when the
+/// game goes on.
+const ANSWERED_WHILE_STOPPED: [&str; 6] = [
+    "game.tree",
+    "game.get",
+    "game.set",
+    "game.signals",
+    "project.state",
+    "rt.output",
+];
+
 /// How long a debugger stop lasts before a call that waits for the game is told about it: a stop
 /// that another call lets go at once is not worth an error.
 const STOP_GRACE: Duration = Duration::from_secs(1);
@@ -877,7 +889,8 @@ impl Run {
         if !self.is_alive() || !self.session.is_connected() {
             return Err(self.gone(method).await);
         }
-        if let Some(stopped) = self.stays_stopped().await {
+        let needs_no_frame = ANSWERED_WHILE_STOPPED.contains(&method);
+        if !needs_no_frame && let Some(stopped) = self.stays_stopped().await {
             return Err(McpError::Process(format!(
                 "'{method}' was not sent to the game: {stopped}"
             )));
@@ -913,8 +926,11 @@ impl Run {
                     }
                     // A script error in the call itself stops the game inside it, and whoever
                     // waits here is the one to let it go. A breakpoint may be resumed by another
-                    // call while this one waits.
-                    let stop = self.debug.stop().filter(|stop| stop.reason == "error");
+                    // call while this one waits. What needs no frame has its answer by now.
+                    let stop = self
+                        .debug
+                        .stop()
+                        .filter(|stop| needs_no_frame || stop.reason == "error");
                     match (&stop, stopped_at_error) {
                         (Some(stop), Some((id, since))) if stop.id == id => {
                             if tokio::time::Instant::now().duration_since(since) >= STOP_GRACE {
@@ -973,7 +989,7 @@ impl Run {
             _ => "by a pause".to_string(),
         };
         format!(
-            "run {} is stopped in the debugger {place}, and it answers nothing until it goes on",
+            "run {} is stopped in the debugger {place}, and it serves nothing that needs a frame until it goes on",
             self.id
         )
     }
