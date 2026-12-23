@@ -83,10 +83,10 @@ jobs:
           $GODOT_PATH --headless --check-only --path . --script addons/godot_mcp/runtime/ops/rt_script.gd
 
       - name: End-to-end tests against a real editor
-        run: cargo test --test editor_e2e_test -- --ignored --test-threads=2
+        run: cargo test --test editor_e2e_test -- --ignored --test-threads=1
 
       - name: The addon stays out of exported games
-        run: cargo test --test addon_export_test -- --ignored
+        run: cargo test --test addon_export_test -- --ignored --test-threads=1
 
       - name: Running game
         run: cargo test --test runtime_e2e_test -- --ignored --test-threads=1
@@ -165,10 +165,10 @@ jobs:
           done
 
       - name: End-to-end tests against a real editor
-        run: cargo test --test editor_e2e_test -- --ignored --test-threads=2
+        run: cargo test --test editor_e2e_test -- --ignored --test-threads=1
 
       - name: The addon stays out of exported games
-        run: cargo test --test addon_export_test -- --ignored
+        run: cargo test --test addon_export_test -- --ignored --test-threads=1
 
       - name: Running game
         run: cargo test --test runtime_e2e_test -- --ignored --test-threads=1

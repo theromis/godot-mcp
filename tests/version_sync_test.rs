@@ -365,3 +365,19 @@ fn every_setting_is_in_the_example_and_the_documents() {
         );
     }
 }
+
+/// The end-to-end suites run one test at a time everywhere, so a failure in CI is judged by the
+/// same rule as one on a contributor's machine.
+#[test]
+fn ci_runs_the_end_to_end_suites_one_test_at_a_time() {
+    let workflow = read(".github/workflows/ci.yml");
+    let runs: Vec<&str> = workflow
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("cargo test") && line.contains("--ignored"))
+        .collect();
+    assert!(!runs.is_empty(), "ci.yml runs no ignored suite");
+    for run in runs {
+        assert!(run.ends_with(" --test-threads=1"), "{run}");
+    }
+}
