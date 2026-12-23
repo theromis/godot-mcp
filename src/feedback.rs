@@ -34,8 +34,17 @@ const SECRET_NAMES: &[&str] = &[
 ];
 /// Types that stand between the name and the value of a declared string.
 const STRING_TYPES: &[&str] = &["String", "StringName", "Variant", "string", "str"];
-/// The word before `token:` in a parser's message.
-const PARSER_WORDS: &[&str] = &["unexpected", "expected", "invalid", "unknown", "illegal"];
+/// What a parser names after `token:`; such a word is no secret.
+const GRAMMAR_WORDS: &[&str] = &[
+    "end",
+    "eof",
+    "EOF",
+    "identifier",
+    "indent",
+    "dedent",
+    "newline",
+    "literal",
+];
 
 /// Prefixes of well-known credential formats, each followed by at least `MIN_AFTER_PREFIX`
 /// characters when it is a credential.
@@ -291,23 +300,22 @@ fn redact_url_passwords(text: &str) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
             .unwrap_or(after.len());
         let address = &after[..end];
-        let user_end = address
-            .find([':', '/', '@', '?', '#'])
-            .unwrap_or(address.len());
-        let (user, tail) = address.split_at(user_end);
-        if let Some(password) = tail.strip_prefix(':') {
-            let port = password.trim_start_matches(|c: char| c.is_ascii_digit());
-            let is_port = port.is_empty() || port.starts_with(['/', '?', '#']);
-            if !is_port && let Some(at) = password.rfind('@').filter(|at| *at > 0) {
+        let Some(at) = address.rfind('@') else {
+            continue;
+        };
+        let is_name = |text: &str| !text.is_empty() && !text.contains(['/', '?', '#']);
+        // After a colon everything up to the last `@` goes: what looks like a port may start a
+        // password.
+        match address[..at].split_once(':') {
+            Some((user, password)) if is_name(user) && !password.is_empty() => {
                 out.push_str(user);
                 out.push(':');
-                out.push_str(REDACTED);
-                rest = &after[user_end + 1 + at..];
             }
-        } else if tail.starts_with('@') && !matches!(user, "" | "git") {
-            out.push_str(REDACTED);
-            rest = &after[user_end..];
+            None if is_name(&address[..at]) && &address[..at] != "git" => {}
+            _ => continue,
         }
+        out.push_str(REDACTED);
+        rest = &after[at..];
     }
     out.push_str(rest);
     out
@@ -324,7 +332,7 @@ fn redact_assigned_values(text: &str) -> String {
             + text[start..]
                 .find(|c| !is_name_char(c))
                 .unwrap_or(text.len() - start);
-        match assigned_value(&text[..start], &text[start..end], &text[end..]) {
+        match assigned_value(&text[start..end], &text[end..]) {
             Some(value) => {
                 out.push_str(&text[cursor..end + value.start]);
                 out.push_str(REDACTED);
@@ -343,7 +351,7 @@ fn redact_assigned_values(text: &str) -> String {
 /// Where the value assigned to `name` lies in the text `after` it; `None` when the name is no
 /// secret's or nothing is assigned to it. When it is unclear how far a value goes, it goes far:
 /// a hidden word costs less than a published secret.
-fn assigned_value(before: &str, name: &str, after: &str) -> Option<std::ops::Range<usize>> {
+fn assigned_value(name: &str, after: &str) -> Option<std::ops::Range<usize>> {
     let lower = name.to_lowercase().replace('-', "_");
     if !SECRET_NAMES.iter().any(|word| lower.ends_with(word)) {
         return None;
@@ -392,16 +400,11 @@ fn assigned_value(before: &str, name: &str, after: &str) -> Option<std::ops::Ran
     }
     let from = skip_spaces(at);
     let value = value_range(&after[from..])?;
-    // Parsers report an "Unexpected token: end".
+    // Parsers report an "Unexpected token: end" or "token: }".
+    let word = &after[from..][value.clone()];
     let parser_message = colon
         && lower == "token"
-        && !after[from..][value.clone()]
-            .chars()
-            .any(|c| c.is_ascii_digit())
-        && before
-            .split_whitespace()
-            .next_back()
-            .is_some_and(|word| PARSER_WORDS.contains(&word.to_lowercase().as_str()));
+        && (GRAMMAR_WORDS.contains(&word) || !word.chars().any(char::is_alphanumeric));
     (!parser_message).then_some(from + value.start..from + value.end)
 }
 
@@ -851,6 +854,19 @@ mod tests {
                 "https://me:{redacted}@example.org/x",
             ),
             (
+                "https://a@corp.com:hunter2@example.org/x",
+                "https://a@corp.com:{redacted}@example.org/x",
+            ),
+            (
+                "https://me:12#ab@example.org",
+                "https://me:{redacted}@example.org",
+            ),
+            (
+                "https://me:12/ab@example.org",
+                "https://me:{redacted}@example.org",
+            ),
+            ("Invalid token: abcdef", "Invalid token: {redacted}"),
+            (
                 "https://k9k9@example.org/x",
                 "https://{redacted}@example.org/x",
             ),
@@ -889,12 +905,12 @@ mod tests {
             "res://levels/very_long_level_name_with_digits_1234567890_abcdefghijklmnop.tscn",
             "task-queue and mask-abcdefgh12345678",
             "sk-short",
-            "Unexpected token: end of file",
+            "Unexpected token: end of file, unexpected token: }",
             "the password is wrong",
             "password == \"\" and secret=",
             "max_tokens=5, keyboard: Space, key: E",
             "password: true",
-            "http://127.0.0.1:9080/a@2x.png",
+            "http://127.0.0.1:9080/a.png and http://example.org/a:b@2x.png",
             "https://example.org/@someone and ssh://git@example.org/x",
             "godot_set_node_properties",
             "Bearer",
