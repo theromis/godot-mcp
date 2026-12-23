@@ -5871,6 +5871,76 @@ async fn run_script_returns_an_exit_code_and_kills_a_script_that_never_quits() {
     );
 }
 
+/// godot_run_script with real Godot: after a SCRIPT ERROR, a main loop that turns over with nothing
+/// left to do ends the run early, whatever its speed. One that works inside a long frame prints
+/// nothing for as long, and is left to finish.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn run_script_tells_an_idle_main_loop_from_one_in_a_long_frame() {
+    let _ = IGNORE;
+    let project = project_dir_with_scripts();
+    let scripts = project.path().join("scripts");
+    // The error ends _initialize before its quit().
+    std::fs::write(
+        scripts.join("idle.gd"),
+        "extends SceneTree\n\nfunc _initialize() -> void:\n\tprint(\"STARTED\")\n\tvar pond: Node = null\n\tpond.queue_free()\n\tquit()\n",
+    )
+    .unwrap();
+    // The error ends one test of the suite; the rest runs in the same frame.
+    std::fs::write(
+        scripts.join("suite.gd"),
+        "extends SceneTree\n\nfunc _initialize() -> void:\n\t_test_pond()\n\tvar until: int = Time.get_ticks_msec() + 6000\n\twhile Time.get_ticks_msec() < until:\n\t\tpass\n\tprint(\"SUMMARY 1 of 2 passed\")\n\tquit()\n\n\nfunc _test_pond() -> void:\n\tvar pond: Node = null\n\tpond.queue_free()\n",
+    )
+    .unwrap();
+    let tools = manager(project.path());
+    let run = |script: &'static str, fixed_fps: Option<u32>| {
+        let tools = Arc::clone(&tools);
+        let mut arguments = json!({
+            "script": script,
+            "project_path": project.path(),
+            "timeout_seconds": 90
+        });
+        if let Some(fps) = fixed_fps {
+            arguments["fixed_fps"] = json!(fps);
+        }
+        async move {
+            let started = std::time::Instant::now();
+            let answer = text_of(&call(&tools, "godot_run_script", arguments).await);
+            (answer, started.elapsed())
+        }
+    };
+    let (idle, idle_fast, suite) = tokio::join!(
+        run("res://scripts/idle.gd", None),
+        run("res://scripts/idle.gd", Some(60)),
+        run("res://scripts/suite.gd", None),
+    );
+    for (answer, elapsed) in [&idle, &idle_fast] {
+        assert!(
+            answer.contains("\"stopped_idle\": true") && answer.contains("scripts/idle.gd:6"),
+            "{answer}"
+        );
+        assert!(answer.contains("STARTED"), "{answer}");
+        assert!(
+            *elapsed < std::time::Duration::from_secs(60),
+            "an idle main loop waited for the timeout: {elapsed:?}"
+        );
+    }
+    let (answer, _) = &suite;
+    assert!(
+        answer.contains("SUMMARY 1 of 2 passed")
+            && answer.contains("\"stopped_idle\": false")
+            && answer.contains("\"exit_code\": 0"),
+        "{answer}"
+    );
+    // The loop is recognized by the frames Godot reports, which are not the script's output.
+    for (answer, _) in [&idle, &idle_fast, &suite] {
+        assert!(
+            !answer.contains("Project FPS") && !answer.contains("V-Sync"),
+            "{answer}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
 async fn run_script_reports_a_script_that_godot_could_not_load() {

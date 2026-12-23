@@ -4875,6 +4875,40 @@ async fn run_script_parses_script_errors_and_kills_a_hang() {
         idle_text.contains("\"timed_out\": false") && idle_text.contains("\"stopped_idle\": true"),
         "{idle_text}"
     );
+    assert!(
+        idle_text.contains("--print-fps") && !idle_text.contains("Project FPS"),
+        "the frame reports were not asked for, or not taken out: {idle_text}"
+    );
+}
+
+/// A suite that runs in one call keeps the main loop inside one frame: silent for seconds after a
+/// failed assertion, and still at work. What it prints at the end must arrive.
+#[tokio::test]
+async fn run_script_waits_for_a_script_that_works_silently_after_a_script_error() {
+    let project = project_dir();
+    write_script(
+        project.path(),
+        "suite.gd",
+        b"extends SceneTree\nfunc _initialize():\n\tpass\n",
+    );
+    let tools = manager_in(project.path(), scripted_godot(project.path()));
+    let result = call_with(
+        &tools,
+        json!({
+            "script": "suite.gd",
+            "project_path": project.path(),
+            "timeout_seconds": 60
+        }),
+    )
+    .await;
+    let body = text(&result);
+    assert!(body.contains("SUMMARY 41 of 42 passed"), "{body}");
+    assert!(
+        body.contains("\"stopped_idle\": false")
+            && body.contains("\"timed_out\": false")
+            && body.contains("\"exit_code\": 1"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -5862,7 +5896,15 @@ case "$*" in
   *idle.gd*)
     echo 'SCRIPT ERROR: Parse Error: unexpected.'
     echo '   at: _init (res://idle.gd:3)'
-    sleep 30
+    i=1
+    while [ $i -le 30 ]; do sleep 1; echo 'Project FPS: 145 (6.89 mspf)'; i=$((i + 1)); done
+    ;;
+  *suite.gd*)
+    echo 'SCRIPT ERROR: Assertion failed.'
+    echo '   at: test_pond (res://suite.gd:7)'
+    sleep 4
+    echo 'SUMMARY 41 of 42 passed'
+    exit 1
     ;;
   *)
     echo 'SCRIPT ERROR: Assertion failed.'
@@ -5881,7 +5923,7 @@ esac
         let path = dir.join("scripted_godot.bat");
         std::fs::write(
             &path,
-            "@echo off\r\necho ARGS %*\r\necho %* | findstr hang.gd >nul\r\nif %errorlevel%==0 (\r\n  echo HANGING\r\n  ping -n 30 127.0.0.1 >nul\r\n  exit /b 0\r\n)\r\necho %* | findstr lines.gd >nul\r\nif %errorlevel%==0 (\r\n  for /L %%i in (1,1,200) do echo out line %%i\r\n  for /L %%i in (1,1,50) do echo err line %%i 1>&2\r\n  ping -n 30 127.0.0.1 >nul\r\n  exit /b 0\r\n)\r\necho %* | findstr spill.gd >nul\r\nif %errorlevel%==0 (\r\n  for /L %%i in (1,1,6000) do echo spill line %%i with some more text to fill it up\r\n  exit /b 0\r\n)\r\necho %* | findstr wrongbase.gd >nul\r\nif %errorlevel%==0 (\r\n  echo ERROR: Can't load the script \"wrongbase.gd\" as it doesn't inherit from SceneTree or MainLoop. 1>&2\r\n  exit /b 0\r\n)\r\necho %* | findstr broken.gd >nul\r\nif %errorlevel%==0 (\r\n  echo SCRIPT ERROR: Parse Error: Expected expression. 1>&2\r\n  echo           at: GDScript::reload ^(res://broken.gd:3^) 1>&2\r\n  echo ERROR: Failed to load script \"res://broken.gd\" with error \"Parse error\". 1>&2\r\n  exit /b 0\r\n)\r\necho %* | findstr gone.gd >nul\r\nif %errorlevel%==0 (\r\n  echo ERROR: Can't load script: gone.gd 1>&2\r\n  exit /b 0\r\n)\r\necho %* | findstr idle.gd >nul\r\nif %errorlevel%==0 (\r\n  echo SCRIPT ERROR: Parse Error: unexpected.\r\n  echo    at: _init ^(res://idle.gd:3^)\r\n  ping -n 30 127.0.0.1 >nul\r\n  exit /b 0\r\n)\r\necho SCRIPT ERROR: Assertion failed.\r\necho    at: _initialize (res://scripts/boom.gd:4)\r\nexit /b 3\r\n",
+            "@echo off\r\necho ARGS %*\r\necho %* | findstr hang.gd >nul\r\nif %errorlevel%==0 (\r\n  echo HANGING\r\n  ping -n 30 127.0.0.1 >nul\r\n  exit /b 0\r\n)\r\necho %* | findstr lines.gd >nul\r\nif %errorlevel%==0 (\r\n  for /L %%i in (1,1,200) do echo out line %%i\r\n  for /L %%i in (1,1,50) do echo err line %%i 1>&2\r\n  ping -n 30 127.0.0.1 >nul\r\n  exit /b 0\r\n)\r\necho %* | findstr spill.gd >nul\r\nif %errorlevel%==0 (\r\n  for /L %%i in (1,1,6000) do echo spill line %%i with some more text to fill it up\r\n  exit /b 0\r\n)\r\necho %* | findstr wrongbase.gd >nul\r\nif %errorlevel%==0 (\r\n  echo ERROR: Can't load the script \"wrongbase.gd\" as it doesn't inherit from SceneTree or MainLoop. 1>&2\r\n  exit /b 0\r\n)\r\necho %* | findstr broken.gd >nul\r\nif %errorlevel%==0 (\r\n  echo SCRIPT ERROR: Parse Error: Expected expression. 1>&2\r\n  echo           at: GDScript::reload ^(res://broken.gd:3^) 1>&2\r\n  echo ERROR: Failed to load script \"res://broken.gd\" with error \"Parse error\". 1>&2\r\n  exit /b 0\r\n)\r\necho %* | findstr gone.gd >nul\r\nif %errorlevel%==0 (\r\n  echo ERROR: Can't load script: gone.gd 1>&2\r\n  exit /b 0\r\n)\r\necho %* | findstr idle.gd >nul\r\nif %errorlevel%==0 (\r\n  echo SCRIPT ERROR: Parse Error: unexpected.\r\n  echo    at: _init ^(res://idle.gd:3^)\r\n  for /L %%i in (1,1,30) do (\r\n    ping -n 2 127.0.0.1 >nul\r\n    echo Project FPS: 145 ^(6.89 mspf^)\r\n  )\r\n  exit /b 0\r\n)\r\necho %* | findstr suite.gd >nul\r\nif %errorlevel%==0 (\r\n  echo SCRIPT ERROR: Assertion failed.\r\n  echo    at: test_pond ^(res://suite.gd:7^)\r\n  ping -n 5 127.0.0.1 >nul\r\n  echo SUMMARY 41 of 42 passed\r\n  exit /b 1\r\n)\r\necho SCRIPT ERROR: Assertion failed.\r\necho    at: _initialize (res://scripts/boom.gd:4)\r\nexit /b 3\r\n",
         )
         .expect("write scripted godot");
         path
