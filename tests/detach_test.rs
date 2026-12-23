@@ -5,7 +5,8 @@
 mod common;
 
 use common::{
-    Session, beating_godot, beats, free_port, project_dir, sleeping_godot, tool_text, wait_for_file,
+    Session, beating_godot, beats, free_port, leaving_godot, project_dir, sleeping_godot,
+    tool_text, wait_for_file,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -270,6 +271,89 @@ async fn what_a_finished_script_left_running_goes_on() {
     wait_for_file(&record).await;
 
     server.kill().await;
+
+    assert_it_goes_on(&record, "what the script started").await;
+}
+
+/// A program that a script started with `OS.create_process` writes to the script's own output, and
+/// so it holds that output open for as long as it runs: for good when it is a local server. The
+/// call is about the script. Its answer has all that Godot wrote and does not wait for the program,
+/// which goes on and can still print.
+#[tokio::test]
+async fn a_finished_script_is_answered_while_its_output_is_held_open() {
+    let project = project_dir();
+    std::fs::write(project.path().join("start.gd"), "extends SceneTree\n").expect("write script");
+    let (godot, record) = leaving_godot(project.path());
+    let mut server = Session::start(free_port(), &godot).await;
+    let reply = server
+        .call_tool(
+            "godot_run_script",
+            json!({"project_path": project.path(), "script": "res://start.gd"}),
+            // The program runs for half a minute.
+            Duration::from_secs(15),
+        )
+        .await;
+
+    let reply = tool_text(&reply);
+    for part in [
+        "\"exit_code\": 3",
+        "\"timed_out\": false",
+        "before it",
+        "after it",
+        "\"output_held_open\"",
+    ] {
+        assert!(reply.contains(part), "no {part} in {reply}");
+    }
+    assert_it_goes_on(&record, "what the script started").await;
+}
+
+/// The same for the game in a pack, which may start a program of its own too.
+#[tokio::test]
+async fn a_finished_pack_run_is_answered_while_its_output_is_held_open() {
+    let project = project_dir();
+    std::fs::write(project.path().join("game.pck"), "GDPC").expect("write pack");
+    let (godot, record) = leaving_godot(project.path());
+    let mut server = Session::start(free_port(), &godot).await;
+    let reply = server
+        .call_tool(
+            "godot_run_pack",
+            json!({"project_path": project.path(), "pack_path": "res://game.pck"}),
+            // The program runs for half a minute.
+            Duration::from_secs(15),
+        )
+        .await;
+
+    let reply = tool_text(&reply);
+    for part in [
+        "\"exit_code\": 3",
+        "\"ran_full_time\": false",
+        "before it",
+        "after it",
+    ] {
+        assert!(reply.contains(part), "no {part} in {reply}");
+    }
+    assert_it_goes_on(&record, "what the game started").await;
+}
+
+/// The client may give the call up while it still waits for more output. The script has ended by
+/// then, so that ends nothing either.
+#[tokio::test]
+async fn a_call_cancelled_with_its_output_held_open_spares_the_program() {
+    let project = project_dir();
+    std::fs::write(project.path().join("start.gd"), "extends SceneTree\n").expect("write script");
+    let (godot, record) = leaving_godot(project.path());
+    let mut server = Session::start(free_port(), &godot).await;
+    let call = json!({"jsonrpc": "2.0", "id": 100, "method": "tools/call",
+        "params": {"name": "godot_run_script",
+                   "arguments": {"project_path": project.path(), "script": "res://start.gd"}}});
+    server.send(&call).await;
+    wait_for_file(&record).await;
+    // Time for the script to end, and less than the call waits after that.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 100}});
+    server.send(&cancel).await;
 
     assert_it_goes_on(&record, "what the script started").await;
 }

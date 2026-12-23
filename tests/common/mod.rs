@@ -249,6 +249,53 @@ pub fn beats(record: &Path) -> usize {
     std::fs::read_to_string(record).map_or(0, |text| text.lines().count())
 }
 
+/// A stand-in for the Godot executable that does what Godot does with a script that starts a
+/// program with `OS.create_process` and quits: it prints a line, leaves the program running with
+/// its own output, prints another line and ends with exit code 3. The program prints a line and
+/// adds one to the returned file as often as the stand-in of `beating_godot`, for half a minute or
+/// until it cannot print any more.
+pub fn leaving_godot(dir: &Path) -> (PathBuf, PathBuf) {
+    let record = dir.join("beats.txt");
+    #[cfg(windows)]
+    {
+        let program = dir.join("left_running.bat");
+        std::fs::write(
+            &program,
+            format!(
+                "@echo off\r\nfor /L %%i in (1,1,30) do (\r\necho still here && echo alive>> \"{}\"\r\nping -n 2 127.0.0.1 > nul\r\n)\r\n",
+                record.display()
+            ),
+        )
+        .expect("write the program left running");
+        let path = dir.join("leaving_godot.bat");
+        std::fs::write(
+            &path,
+            format!(
+                "@echo off\r\necho before it\r\nstart \"\" /b cmd /c \"{}\"\r\necho after it\r\nexit /b 3\r\n",
+                program.display()
+            ),
+        )
+        .expect("write leaving godot");
+        (path, record)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("leaving_godot.sh");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho before it\n(\n  i=0\n  while [ -e \"$0\" ] && [ $i -lt 150 ]; do\n    echo still here || exit\n    echo alive >> '{}'\n    sleep 0.2\n    i=$((i + 1))\n  done\n) &\necho after it\nexit 3\n",
+                record.display()
+            ),
+        )
+        .expect("write leaving godot");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod leaving godot");
+        (path, record)
+    }
+}
+
 /// A stand-in for the Godot executable that prints a line, waits, prints another and exits.
 pub fn slowly_printing_godot(dir: &Path) -> PathBuf {
     #[cfg(windows)]

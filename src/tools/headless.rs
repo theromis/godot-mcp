@@ -403,6 +403,9 @@ fn plural(count: usize, noun: &str) -> String {
 /// Said when another script run worked in the same project at the same time.
 const OVERLAP_NOTE: &str = "another godot_run_script worked in this project at the same time: this run's repair waited for it to finish writing, and resource_repairs, editor_refresh and resource_damage may name files that run wrote";
 
+/// Said when the answer did not wait for a program the script left running.
+const OUTPUT_HELD_OPEN: &str = "a program the script started still runs and shares the script's stdout or stderr: this answer did not wait for it to end, and what it prints from now on is not kept";
+
 fn script_run_result(
     report: &ScriptRun,
     script_res: &str,
@@ -506,6 +509,7 @@ fn script_run_result(
         "stderr_log": report.stderr_log,
         "output_log_error": report.log_error,
         "stdout_buffered": report.stdout_buffered,
+        "output_held_open": report.output_held_open.then_some(OUTPUT_HELD_OPEN),
         "exit_leaks": (!exit_leaks.is_empty()).then_some(&exit_leaks),
         "hint": (!exit_leaks.is_empty()).then_some(EXIT_LEAK_HINT),
         "script_errors": script_errors.iter().map(|error| json!({
