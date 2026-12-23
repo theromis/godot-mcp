@@ -129,6 +129,22 @@ pub fn classify_script(source: &str, needle: &str) -> Kind {
     }
 }
 
+/// Whether the code of a GDScript file names the global class `class`: comments, strings and the
+/// members of something else (`Menu.Stats`) do not count.
+pub fn names_class(source: &str, class: &str) -> bool {
+    if !source.contains(class) {
+        return false;
+    }
+    let tokens = lex(source);
+    tokens.iter().enumerate().any(|(at, token)| {
+        *token == Token::Word(class)
+            && !matches!(
+                at.checked_sub(1).and_then(|before| tokens.get(before)),
+                Some(Token::Mark("."))
+            )
+    })
+}
+
 /// Splits GDScript into words, string contents, marks and line ends; comments are dropped, and
 /// so are line ends inside brackets, as GDScript ignores them there.
 fn lex(source: &str) -> Vec<Token<'_>> {

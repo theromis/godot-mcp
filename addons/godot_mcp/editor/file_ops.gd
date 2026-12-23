@@ -391,7 +391,32 @@ func _describe_file(res_path: String) -> Dictionary:
             for item: String in [part, part.get_basename() + ".md5"]:
                 if FileAccess.file_exists(item) and not imported.has(item):
                     imported.append(item)
-    return {"path": res_path, "kind": "file", "uid": uid, "companions": companions, "imported": imported, "referenced_by": []}
+    return {"path": res_path, "kind": "file", "uid": uid, "class": _declared_class(res_path), "companions": companions, "imported": imported, "referenced_by": []}
+
+## The class_name that a script declares, or "". Other scripts name it instead of the path.
+func _declared_class(res_path: String) -> String:
+    if res_path.get_extension().to_lower() != "gd":
+        return ""
+    var kinds: PackedInt32Array = PackedInt32Array()
+    var texts: PackedStringArray = PackedStringArray()
+    _lex(FileAccess.get_file_as_string(res_path), kinds, texts)
+    for at: int in kinds.size():
+        if _word(kinds, texts, at) == "class_name":
+            return _word(kinds, texts, at + 1)
+    return ""
+
+## Whether the code of a GDScript source names the global class: comments, strings and the members
+## of something else (Menu.Stats) do not count.
+func names_class(source: String, global_class: String) -> bool:
+    if global_class.is_empty() or not source.contains(global_class):
+        return false
+    var kinds: PackedInt32Array = PackedInt32Array()
+    var texts: PackedStringArray = PackedStringArray()
+    _lex(source, kinds, texts)
+    for at: int in kinds.size():
+        if _word(kinds, texts, at) == global_class and not _is_mark(kinds, texts, at - 1, "."):
+            return true
+    return false
 
 ## Fills referenced_by of every file target with the project files that name it by path or UID.
 ## The targets and their companions do not count. The .godot cache, hidden folders and folders
@@ -443,6 +468,8 @@ func _find_references(targets: Array[Dictionary], report: Dictionary) -> void:
                 by.append("path")
             if not str(target["uid"]).is_empty() and mentions(text, str(target["uid"])):
                 by.append("uid")
+            if extension == "gd" and names_class(text, str(target["class"])):
+                by.append("class_name")
             if not by.is_empty():
                 target["referenced_by"].append({"file": candidate, "by": by, "kind": _reference_kind(extension, text, target, by)})
     if skipped_large > 0:
@@ -451,7 +478,7 @@ func _find_references(targets: Array[Dictionary], report: Dictionary) -> void:
 ## How a file of the given extension names target: a script that only writes it can create it
 ## again; every other file uses it.
 func _reference_kind(extension: String, text: String, target: Dictionary, by: Array[String]) -> String:
-    if extension != "gd":
+    if extension != "gd" or by.has("class_name"):
         return KIND_USED
     var needles: Array[String] = []
     if by.has("path"):

@@ -11942,3 +11942,48 @@ async fn breakpoints_that_the_play_mode_ignores_are_named() {
         text(&played)
     );
 }
+
+/// Scripts name a class_name without its path; deleting the script that declares it breaks them.
+#[tokio::test]
+async fn a_script_whose_class_other_scripts_name_is_not_deleted_without_force() {
+    let project = project_dir();
+    let root = project.path();
+    for (name, script) in [
+        ("stats.gd", "class_name Stats\nextends Resource\n"),
+        ("hero.gd", "extends Node\n\n@export var stats: Stats\n"),
+        (
+            "talk.gd",
+            "extends Node\n\nenum Page { STATS }\n# Stats\nvar title := \"Stats\"\nvar my_Stats := Menu.Stats\n",
+        ),
+        ("lonely.gd", "class_name Lonely extends Node\n"),
+    ] {
+        std::fs::write(root.join(name), script).expect("script");
+    }
+    let delete = |paths: Value| async move {
+        call(
+            "godot_delete_file",
+            json!({"paths": paths, "project_path": root}),
+        )
+        .await
+    };
+    let refused = delete(json!(["res://stats.gd"])).await;
+    assert!(refused.is_error, "{}", text(&refused));
+    let body = text(&refused);
+    let start = body.find('{').expect("a report");
+    let report: Value = serde_json::Deserializer::from_str(&body[start..])
+        .into_iter()
+        .next()
+        .expect("a report")
+        .expect("JSON report");
+    assert_eq!(
+        report["references"][0]["referenced_by"],
+        json!([{"file": "res://hero.gd", "by": ["class_name"], "kind": "used"}]),
+        "{report}"
+    );
+    assert!(root.join("stats.gd").exists());
+
+    let lonely = delete(json!(["res://lonely.gd"])).await;
+    assert!(!lonely.is_error, "{}", text(&lonely));
+    let both = delete(json!(["res://stats.gd", "res://hero.gd"])).await;
+    assert!(!both.is_error, "{}", text(&both));
+}

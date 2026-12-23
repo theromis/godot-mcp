@@ -8,7 +8,7 @@
 //! A script that only writes the file (a generator saving its output) does not count: it can
 //! create the file again (`reference_kind`).
 
-use super::reference_kind::{Kind, classify_script};
+use super::reference_kind::{Kind, classify_script, names_class};
 use super::{EditorChoice, ToolManager};
 use crate::bridge_protocol::for_editor;
 use crate::error::McpError;
@@ -46,7 +46,7 @@ const IMPORTED_PREFIX: &str = "res://.godot/imported/";
 pub fn catalog() -> Vec<Tool> {
     vec![super::tool(
         DELETE,
-        "Deletes project files with their .uid, .import and .godot/imported data. Refuses a file still referenced by res:// path or uid:// unless force; each reference has kind used, or written (a .gd only writes the file: does not refuse). Refuses project.godot, .godot/, the MCP addon, a .uid/.import whose file exists, and directories (empty ones with allow_empty_dir); all or nothing. With the editor, its tabs close (unsaved ones refuse) and files go to the trash unless trash is false. Without it deletion is permanent and the editor needs a rescan. dry_run previews. class_name and run-time paths are not searched; without the editor, neither are binary .scn/.res.",
+        "Deletes project files with their .uid, .import and .godot/imported data. Refuses a file still referenced by path, uid:// or class_name unless force; each reference has kind used, or written (a .gd only writes the file: does not refuse). Refuses project.godot, .godot/, the MCP addon, a .uid/.import whose file exists, and directories (empty ones with allow_empty_dir); all or nothing. With the editor, its tabs close (unsaved ones refuse) and files go to the trash unless trash is false. Without it deletion is permanent and the editor needs a rescan. dry_run previews. Paths built at run time are not found; without the editor, neither are binary .scn/.res.",
         json!({
             "paths": {
                 "type": "array",
@@ -184,6 +184,8 @@ struct Target {
     file: PathBuf,
     directory: bool,
     uid: Option<String>,
+    /// The `class_name` a script declares: other scripts name it instead of the path.
+    class: Option<String>,
     /// `.uid` and `.import` next to the file, then the imported data the `.import` names.
     companions: Vec<PathBuf>,
     referenced_by: Vec<Value>,
@@ -233,6 +235,7 @@ fn delete_on_disk(project: &Path, requested: &[String], options: Options) -> Val
                     file,
                     directory: true,
                     uid: None,
+                    class: None,
                     companions: Vec::new(),
                     referenced_by: Vec::new(),
                 });
@@ -488,11 +491,16 @@ fn describe_file(project: &Path, res_path: String, file: PathBuf) -> Target {
             .ok()
             .and_then(|text| text.lines().next().and_then(header_uid));
     }
+    let class = (extension(&file) == "gd")
+        .then(|| std::fs::read_to_string(&file).ok())
+        .flatten()
+        .and_then(|text| crate::godot::class_cache::header_class(&text));
     Target {
         res_path,
         file,
         directory: false,
         uid,
+        class,
         companions,
         referenced_by: Vec::new(),
     }
@@ -564,6 +572,14 @@ fn find_references(project: &Path, targets: &mut [Target]) -> Unchecked {
             {
                 by.push("uid");
             }
+            if kind == "gd"
+                && target
+                    .class
+                    .as_deref()
+                    .is_some_and(|class| names_class(&text, class))
+            {
+                by.push("class_name");
+            }
             if !by.is_empty() {
                 let kind = reference_kind(&kind, &text, target, &by);
                 target.referenced_by.push(json!({
@@ -580,7 +596,7 @@ fn find_references(project: &Path, targets: &mut [Target]) -> Unchecked {
 /// How a file of extension `extension` names `target`: a script that only writes it can
 /// recreate it; every other file uses it.
 fn reference_kind(extension: &str, text: &str, target: &Target, by: &[&str]) -> Kind {
-    if extension != "gd" {
+    if extension != "gd" || by.contains(&"class_name") {
         return Kind::Used;
     }
     let mut needles = Vec::new();

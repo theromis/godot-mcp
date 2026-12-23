@@ -4011,6 +4011,12 @@ async fn files_are_deleted_through_the_editor_with_companions_and_tabs() {
                 "[gd_scene format=3]\n\n[ext_resource type=\"Script\" path=\"res://used.gd\" id=\"1\"]\n\n[node name=\"Uses\" type=\"Node\"]\nscript = ExtResource(\"1\")\n",
             ),
             ("old.gd", "extends Node\n"),
+            ("stats.gd", "class_name Stats\nextends Resource\n"),
+            ("hero.gd", "extends Node\n\n@export var stats: Stats\n"),
+            (
+                "talk.gd",
+                "extends Node\n\n# Stats\nvar title := \"Stats\"\nvar my_Stats := 1\n",
+            ),
             ("nested/project.godot", "config_version=5\n"),
             (
                 "nested/uses_old.tscn",
@@ -4051,6 +4057,15 @@ async fn files_are_deleted_through_the_editor_with_companions_and_tabs() {
                 .expect("probe")
         }
     };
+
+    let named = delete(json!({"paths": ["res://stats.gd"], "dry_run": true})).await;
+    assert!(named.is_error, "{named:?}");
+    let named = format!("{named:?}");
+    assert!(
+        named.contains("still used by 1 file(s): res://hero.gd"),
+        "{named}"
+    );
+    assert!(named.contains("class_name"), "{named}");
 
     assert!(
         project.join("old.gd.uid").is_file(),
