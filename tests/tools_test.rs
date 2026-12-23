@@ -6,7 +6,7 @@ use common::{
     fake_godot, free_port, is_tool_error, project_dir, recording_godot, tool_text, wait_for_file,
 };
 use godot_mcp::bridge::BridgeClient;
-use godot_mcp::cli_runner::CliRunner;
+use godot_mcp::cli_runner::{CliRunner, ExportMode};
 use godot_mcp::protocol::ToolResult;
 use godot_mcp::tools::ToolManager;
 use serde_json::{Value, json};
@@ -11718,5 +11718,34 @@ async fn run_script_follows_a_base_that_is_an_inner_class() {
     for header in started {
         let (message, ran) = run(header).await;
         assert!(ran, "{header}: {message}");
+    }
+}
+
+/// Importing and exporting start an editor. Its bridge would answer calls meant for the person's
+/// editor while it runs, and what they change would be gone when it exits.
+#[tokio::test]
+async fn the_editors_that_import_and_export_open_no_bridge() {
+    let project = project_dir();
+    let engine = tempfile::tempdir().expect("engine dir");
+    let godot = common::env_printing_godot(engine.path(), "GODOT_MCP_NO_BRIDGE");
+    let runner = CliRunner::new(godot);
+    let limit = std::time::Duration::from_secs(20);
+    let root = project.path();
+    let output = root.join("build/game.pck");
+    let printed = [
+        runner.import_project(root).await.expect("import").stdout,
+        runner
+            .import_project_within(root, limit)
+            .await
+            .expect("import within")
+            .stdout,
+        runner
+            .export_project(root, ExportMode::Pack, "Linux", &output, limit)
+            .await
+            .expect("export")
+            .stdout,
+    ];
+    for stdout in printed {
+        assert!(stdout.contains("GODOT_MCP_NO_BRIDGE=[1]"), "{stdout}");
     }
 }

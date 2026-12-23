@@ -1540,12 +1540,20 @@ impl CliRunner {
         outcome
     }
 
+    /// An editor that does one job and exits. Its bridge stays closed: it would answer calls meant
+    /// for the person's editor, and what they change would be gone with it.
+    fn batch_editor(&self) -> Command {
+        let mut command = Command::new(&self.godot_binary);
+        command.env("GODOT_MCP_NO_BRIDGE", "1");
+        command
+    }
+
     /// Imports every new or changed resource: `godot --headless --path <project> --import`.
     ///
     /// The process exits when the import finishes, so the caller can tell which sidecars
     /// appeared. On timeout the process is killed.
     pub async fn import_project(&self, project_path: &Path) -> Result<ImportRun> {
-        let mut command = Command::new(&self.godot_binary);
+        let mut command = self.batch_editor();
         command
             .arg("--headless")
             .arg("--path")
@@ -1784,7 +1792,7 @@ impl CliRunner {
         project_path: &Path,
         limit: Duration,
     ) -> Result<HeadlessRun> {
-        let mut command = Command::new(&self.godot_binary);
+        let mut command = self.batch_editor();
         command
             .arg("--headless")
             .arg("--path")
@@ -1805,7 +1813,7 @@ impl CliRunner {
         output: &Path,
         limit: Duration,
     ) -> Result<HeadlessRun> {
-        let mut command = Command::new(&self.godot_binary);
+        let mut command = self.batch_editor();
         command
             .arg("--headless")
             .arg("--path")
