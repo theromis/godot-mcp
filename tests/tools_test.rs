@@ -11749,3 +11749,124 @@ async fn the_editors_that_import_and_export_open_no_bridge() {
         assert!(stdout.contains("GODOT_MCP_NO_BRIDGE=[1]"), "{stdout}");
     }
 }
+
+/// A limit is refused by name: a value outside it is never replaced by another one without a word.
+#[tokio::test]
+async fn a_value_outside_a_limit_is_refused_and_not_replaced() {
+    let step = |step: Value| json!({"steps": [step]});
+    for (tool, arguments, needle) in [
+        (
+            "godot_game_wait",
+            json!({"frames": -5}),
+            "'frames' must be at least 0",
+        ),
+        (
+            "godot_game_wait",
+            json!({"frames": 100000}),
+            "'frames' must be at most 600",
+        ),
+        (
+            "godot_game_wait",
+            json!({"node": "Player", "timeout": 0}),
+            "'timeout' must be at least 1",
+        ),
+        (
+            "godot_game_wait",
+            json!({"node": "Player", "timeout": 601}),
+            "'timeout' must be at most 600",
+        ),
+        (
+            "godot_game_observe",
+            json!({"signals": ["hit"], "frames": 0}),
+            "'frames' must be at least 1",
+        ),
+        (
+            "godot_game_observe",
+            json!({"signals": ["hit"], "frames": 601}),
+            "'frames' must be at most 600",
+        ),
+        (
+            "godot_game_tree",
+            json!({"depth": -1}),
+            "'depth' must be at least 0",
+        ),
+        (
+            "godot_game_tree",
+            json!({"max_nodes": 0}),
+            "'max_nodes' must be at least 1",
+        ),
+        (
+            "godot_game_tree",
+            json!({"max_nodes": 401}),
+            "'max_nodes' must be at most 400",
+        ),
+        (
+            "godot_game_screenshot",
+            json!({"max_dimension": 1}),
+            "'max_dimension' must be at least 16",
+        ),
+        (
+            "godot_game_screenshot",
+            json!({"max_dimension": 4097}),
+            "'max_dimension' must be at most 4096",
+        ),
+        (
+            "godot_capture_viewport",
+            json!({"max_dimension": -1}),
+            "'max_dimension' must be at least 16",
+        ),
+        (
+            "godot_run_output",
+            json!({"level": "loud"}),
+            "must be one of",
+        ),
+        (
+            "godot_run_output",
+            json!({"since": -1}),
+            "'since' must be at least 0",
+        ),
+        (
+            "godot_debug_control",
+            json!({"action": "pause", "wait_seconds": -1}),
+            "'wait_seconds' must be at least 0",
+        ),
+        (
+            "godot_debug_control",
+            json!({"action": "pause", "wait_seconds": 301}),
+            "'wait_seconds' must be at most 300",
+        ),
+        (
+            "godot_debug_state",
+            json!({"frame": -1}),
+            "'frame' must be at least 0",
+        ),
+        (
+            "godot_game_input",
+            step(json!({"type": "wait", "frames": 601})),
+            "frames' must be at most 600",
+        ),
+        (
+            "godot_game_input",
+            step(json!({"type": "wait", "node": "Player", "timeout": 0})),
+            "timeout' must be at least 1",
+        ),
+        (
+            "godot_game_input",
+            step(json!({"type": "joy_axis", "axis": "left_x", "value": 1.5})),
+            "value' must be at most 1",
+        ),
+        (
+            "godot_game_input",
+            step(json!({"type": "action", "action": "jump", "strength": 2})),
+            "strength' must be at most 1",
+        ),
+    ] {
+        let answer = call(tool, arguments.clone()).await;
+        assert!(answer.is_error, "{tool} {arguments}: {}", text(&answer));
+        assert!(
+            text(&answer).contains(needle),
+            "{tool} {arguments}: {}",
+            text(&answer)
+        );
+    }
+}

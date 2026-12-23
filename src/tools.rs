@@ -1398,6 +1398,7 @@ fn build_catalog(feedback_mode: FeedbackMode) -> Vec<(Module, Vec<Tool>)> {
                 },
                 "max_dimension": {
                     "type": "integer",
+                    "minimum": 16,
                     "description": "Longest side in pixels after downscaling. Default 1568."
                 }
             }),

@@ -9,13 +9,13 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_run_output",
             "Reads logs, warnings and errors (with stack traces) from a managed process run or the editor's running game. lines, error_count and warning_count are what the game's logger saw after the MCP runtime started (prints, push_warning, push_error, engine errors). debugger_errors is the complete list the editor's Debugger > Errors tab counts, kept for the whole run: engine WARNING/ERROR lines, script errors and the GDScript analyzer's warnings (UNUSED_VARIABLE and the like, sent at script load and never printed), with level, text, file, line, stack, and identical ones grouped with count; error_count and warning_count there count every one. The editor keeps its last game's list after that game ends.",
-            json!({"run_id": s("Optional run id. Default: newest process run, else the editor game."), "since": i("Return entries with seq >= since. With since above 0, debugger_errors has its counts only, not its groups."), "level": s("all (default), warning (warnings and errors), or error. Filters lines and the debugger_errors groups.")}),
+            json!({"run_id": s("Optional run id. Default: newest process run, else the editor game."), "since": ir("Return entries with seq >= since. With since above 0, debugger_errors has its counts only, not its groups.", 0, None), "level": {"type": "string", "enum": ["all", "warning", "error"], "description": "all (default), warning (with errors) or error. Filters lines and the debugger_errors groups."}}),
             &[],
         ).read_only(),
         tool(
             "godot_game_tree",
             "Lists live nodes in the running game (path, class, position, visible text).",
-            json!({"run_id": s(""), "root": s("Default: current scene. \"/root\" includes autoloads."), "depth": i(""), "max_nodes": i("Default 150."), "name": s(""), "class": s(""), "group": s(""), "text": s("")}),
+            json!({"run_id": s(""), "root": s("Default: current scene. \"/root\" includes autoloads."), "depth": ir("Levels below root. Default 32.", 0, None), "max_nodes": ir("Default 150.", 1, Some(400)), "name": s(""), "class": s(""), "group": s(""), "text": s("")}),
             &[],
         ).read_only(),
         tool(
@@ -57,7 +57,7 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_game_observe",
             "Connects to signals for a few frames and returns the ones that fired, then disconnects. Refused while the game is held: step with godot_game_physics, then read with godot_game_signals.",
-            json!({"run_id": s(""), "path": s(""), "signals": {"type": "array", "items": {"type": "string"}}, "frames": i("How many frames to watch (default 1, max 600).")}),
+            json!({"run_id": s(""), "path": s(""), "signals": {"type": "array", "items": {"type": "string"}}, "frames": ir("Frames to watch, default 1.", 1, Some(600))}),
             &["signals"],
         ).read_only(),
         tool(
@@ -81,7 +81,7 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_game_wait",
             "Waits for frames or game seconds, for node to exist, for signal on node, for a property of node to satisfy op and value, or for a scene_generation newer than given (combinable with node and property; signal is not). Properties are read with get only, / for Dictionary keys or Object properties; a missing segment is an error naming it, not a timeout; private names, script and Array elements are refused. eq/ne need the same type (or null; a whole number matches an int), lt/gt numbers of one type; strings are never coerced. Answers carry the observed value, frames and seconds (game seconds waited) and scene context. A frame count is a different time at every frame rate; seconds is game time (delta, scaled by Engine.time_scale; none while the tree is paused). Refused while held: step with godot_game_physics.",
-            json!({"run_id": s(""), "frames": i("Frames to wait, default 1. Ignored when node, signal, property or scene_generation is set (then only the default of timeout)."), "seconds": {"type": "number", "minimum": 0.001, "maximum": 60, "description": "Game seconds to wait, instead of frames; with node, signal, property or scene_generation, the timeout in game seconds instead of timeout. Not with frames or timeout. Gives up after 120 real seconds (time_scale near 0, paused tree)."}, "node": s("Wait until this node exists. Required with property."), "signal": s("Signal of node to wait for."), "property": s("Public property path; / for a Dictionary key or Object property."), "op": s("eq, ne, lt, lte, gt, gte, or exists."), "value": {"type": ["string", "number", "integer", "boolean", "object", "array", "null"], "description": "Value to compare. null works with eq and ne on any property."}, "scene_generation": i("Wait until the running scene generation is greater than this."), "timeout": i("Frames before giving up. Default: frames when given, else 180; max 600. For a timeout in game seconds use seconds."), "time_scale": n("Engine.time_scale, 0 to 8, kept after this call until changed (restored when the game exits).")}),
+            json!({"run_id": s(""), "frames": ir("Frames to wait, default 1. Ignored when node, signal, property or scene_generation is set (then only the default of timeout).", 0, Some(600)), "seconds": {"type": "number", "minimum": 0.001, "maximum": 60, "description": "Game seconds to wait, instead of frames; with node, signal, property or scene_generation, the timeout in game seconds instead of timeout. Not with frames or timeout. Gives up after 120 real seconds (time_scale near 0, paused tree)."}, "node": s("Wait until this node exists. Required with property."), "signal": s("Signal of node to wait for."), "property": s("Public property path; / for a Dictionary key or Object property."), "op": s("eq, ne, lt, lte, gt, gte, or exists."), "value": {"type": ["string", "number", "integer", "boolean", "object", "array", "null"], "description": "Value to compare. null works with eq and ne on any property."}, "scene_generation": i("Wait until the running scene generation is greater than this."), "timeout": ir("Frames before giving up. Default: frames when given, else 180. For a timeout in game seconds use seconds.", 1, Some(600)), "time_scale": n("Engine.time_scale, 0 to 8, kept after this call until changed (restored when the game exits).")}),
             &[],
         ).additive_idempotent(),
         tool(
@@ -124,7 +124,7 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_game_screenshot",
             "Captures the game window, a viewport or a Camera2D/Camera3D as one PNG; frames above 1 makes a sheet (longer series: godot_game_record). The text gives the scale to godot_game_input coordinates (multiply an image pixel by it; per cell in a sheet), pixels changed since the previous capture, and the path (window, forced_draw, mixed; STALE: older than the game state); NEARLY ONE COLOUR flags an image that is one colour almost everywhere. save_baseline stores the image by name (at most 8, each at most 512x512); baseline compares with one and reports changed, ratio and bounds: exact while the differing rows hold at most 65536 pixels, else sampled on a grid (at tolerance 0 a change the grid misses is located row by row and changed counts rows). A missing baseline or roi outside the image is an error; a headless game is an error with no image. While held, one capture shows the held state; a sheet or camera switch is refused. aim renders only the 3D world (no HUD) from a temporary copy of the game camera, moving nothing (answer: aim); with frames it is a sheet of aimed shots, every process frames apart, for a close-up of something that moves.",
-            json!({"run_id": s(""), "node": s("Viewport, or node whose viewport to capture."), "camera": s("Camera2D or Camera3D to make current. With aim: the Camera3D to copy."), "aim": aim_schema(), "max_dimension": i("Longest image side in pixels. Default 768."), "frames": ir("Frames in the sheet, default 1.", 1, Some(8)), "every": ir("Process frames between shots, default 1.", 1, Some(240)), "baseline": s("Name of a saved image to compare."), "save_baseline": s("Save the returned image under this name (letters, digits, _, -)."), "roi": roi_schema(), "tolerance": ir("With baseline: per-channel difference still unchanged, default 0.", 0, Some(255))}),
+            json!({"run_id": s(""), "node": s("Viewport, or node whose viewport to capture."), "camera": s("Camera2D or Camera3D to make current. With aim: the Camera3D to copy."), "aim": aim_schema(), "max_dimension": ir("Longest image side in pixels. Default 768.", 16, Some(4096)), "frames": ir("Frames in the sheet, default 1.", 1, Some(8)), "every": ir("Process frames between shots, default 1.", 1, Some(240)), "baseline": s("Name of a saved image to compare."), "save_baseline": s("Save the returned image under this name (letters, digits, _, -)."), "roi": roi_schema(), "tolerance": ir("With baseline: per-channel difference still unchanged, default 0.", 0, Some(255))}),
             &[],
         ).read_only(),
         tool(
@@ -149,13 +149,13 @@ pub fn catalog() -> Vec<Tool> {
         tool(
             "godot_debug_control",
             "Pause, resume, or step a process run that this server is debugging. Pause is refused on a game held with godot_game_physics: it is already still.",
-            json!({"run_id": s(""), "action": {"type": "string", "enum": ["pause", "resume", "step_into", "step_over", "step_out"]}, "wait_seconds": i("How long to wait for the next stop. Default 10.")}),
+            json!({"run_id": s(""), "action": {"type": "string", "enum": ["pause", "resume", "step_into", "step_over", "step_out"]}, "wait_seconds": ir("How long to wait for the next stop. Default 10.", 0, Some(300))}),
             &["action"],
         ).additive(),
         tool(
             "godot_debug_state",
             "Stack frames and variables of a stopped process run.",
-            json!({"run_id": s(""), "frame": i("0 is the innermost frame.")}),
+            json!({"run_id": s(""), "frame": ir("0 is the innermost frame.", 0, None)}),
             &[],
         ).read_only(),
     ]
@@ -191,7 +191,7 @@ fn step_schema() -> Value {
             "type": {"type": "string", "enum": ["action", "key", "text", "mouse_move", "mouse_button", "touch", "click", "click_node", "swipe", "path", "circle", "joy_button", "joy_axis", "wait", "time_scale"]},
             "phase": {"type": "string", "enum": ["tap", "press", "release", "move"], "description": "Default tap. move drags a touch that is down."},
             "action": {"type": "string", "description": "Input Map action name."},
-            "strength": {"type": "number", "description": "action: 0 to 1, default 1."},
+            "strength": {"type": "number", "minimum": 0, "maximum": 1, "description": "action; default 1."},
             "key": {"type": "string", "description": "Engine key name: Right, Space, A."},
             "text": {"type": "string"},
             "x": {"type": "number"}, "y": {"type": "number"},
@@ -201,15 +201,15 @@ fn step_schema() -> Value {
             "pointer": {"type": "string", "enum": ["mouse", "touch"], "description": "click_node, swipe, path, circle: mouse (default) or touch."},
             "node": {"type": "string", "description": "Node path in the game."},
             "signal": {"type": "string"},
-            "frames": {"type": "integer", "description": "wait: 0 to 600; swipe: 1 to 60, default 8."},
+            "frames": ir("wait: default 1; swipe: 1 to 60, default 8.", 0, Some(600)),
             "points": {"type": "array", "description": "path: 2 to 256 [x, y].", "items": {"type": "array", "items": {"type": "number"}}},
             "frames_per_point": {"type": "integer", "description": "path, circle: frames per segment, 1 to 60, default 1."},
             "center": {"type": "array", "description": "circle: [x, y].", "items": {"type": "number"}},
             "radius": {"type": "number", "description": "circle: above 0."},
             "turns": {"type": "integer", "description": "circle: 1 to 8, default 1."},
             "points_per_turn": {"type": "integer", "description": "circle: 4 to 64, default 16."},
-            "timeout": {"type": "integer", "description": "wait: frames before giving up, 1 to 600."},
-            "axis": {"type": "string"}, "value": {"type": "number", "description": "joy_axis: -1 to 1."},
+            "timeout": ir("wait: frames before giving up, default 180.", 1, Some(600)),
+            "axis": {"type": "string"}, "value": {"type": "number", "minimum": -1, "maximum": 1, "description": "joy_axis."},
             "device": {"type": "integer"},
             "scale": {"type": "number", "description": "time_scale: Engine.time_scale, 0 to 8, kept until changed."}
         },
