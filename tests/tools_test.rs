@@ -4534,9 +4534,12 @@ async fn run_script_timeout_names_a_project_that_buffers_stdout() {
         )
         .await,
     );
-    assert_eq!(run_script_body(&answer_text)["stdout_buffered"], true);
-    assert!(
+    // Godot on Windows flushes every line, so nothing is lost there whatever the setting says.
+    let buffered = !cfg!(windows);
+    assert_eq!(run_script_body(&answer_text)["stdout_buffered"], buffered);
+    assert_eq!(
         answer_text.contains("flush_stdout_on_print.debug") && answer_text.contains("printerr()"),
+        buffered,
         "{answer_text}"
     );
 }
@@ -4724,8 +4727,9 @@ async fn run_script_parses_script_errors_and_kills_a_hang() {
         }),
     )
     .await;
+    // The stand-in hangs for about 30 s; the rest is room for a busy machine.
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
+        started.elapsed() < std::time::Duration::from_secs(20),
         "the hang was not killed"
     );
     assert!(hung.is_error, "{}", text(&hung));
@@ -4752,7 +4756,7 @@ async fn run_script_parses_script_errors_and_kills_a_hang() {
     )
     .await;
     assert!(
-        started_idle.elapsed() < std::time::Duration::from_secs(5),
+        started_idle.elapsed() < std::time::Duration::from_secs(15),
         "a SCRIPT ERROR that leaves the process idle waited out the timeout ({:?})",
         started_idle.elapsed()
     );

@@ -136,6 +136,7 @@ pub struct ScriptRun {
     /// Why a stream that outgrew the answer could not be kept whole.
     pub log_error: Option<String>,
     /// The project turned off flushing `print()`, so a killed process loses what Godot still held.
+    /// Never true on Windows, where Godot flushes all the same.
     pub stdout_buffered: bool,
 }
 
@@ -1291,7 +1292,8 @@ impl CliRunner {
                 Some(logs),
             )
             .await?;
-        run.stdout_buffered = project_buffers_stdout(project_path);
+        // A debug build of Godot flushes every line on Windows, whatever the setting says.
+        run.stdout_buffered = !cfg!(windows) && project_buffers_stdout(project_path);
         Ok(run)
     }
 
