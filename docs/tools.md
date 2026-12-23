@@ -146,10 +146,11 @@ Different projects never wait for each other. A client that sends calls one at a
 
 These Godot processes end with the server, however it ends, also when a client kills it in the middle of a call:
 
-- The headless Godot of `godot_run_script`, `godot_review_assets` and `godot_world_map`. Only the server keeps its time limit, so a script stuck in a loop would otherwise run for good.
+- The headless Godot of `godot_run_script`, `godot_review_assets` and `godot_world_map`, and the game of `godot_run_pack`. Only the server keeps their time limit, so a script stuck in a loop would otherwise run for good.
+- The headless Godot that `godot_export_project` starts for the import and the export, and `godot_set_import_params` for the import, with the programs an export waits for, such as `gradlew` in an Android build. An export cut off this way can leave an incomplete file at `output_path`.
 - The private headless editor behind the `godot_code_*` tools.
 
-An editor opened with `godot_launch_editor` stays open. A program that a script started with `OS.create_process` and left running when it quit goes on too.
+An editor opened with `godot_launch_editor` stays open. A program that a script started with `OS.create_process` and left running when it quit goes on too, and so does what a finished export left running, such as the Gradle daemon.
 
 ## Exporting
 

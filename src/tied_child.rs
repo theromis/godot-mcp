@@ -18,6 +18,10 @@
 use std::io;
 use tokio::process::{Child, Command};
 
+/// How long the system's kill command may take before the caller goes on without it.
+#[cfg(windows)]
+const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A running child that is killed, with everything it started, when this value is dropped and
 /// when this server is gone.
 pub struct TiedChild {
@@ -42,7 +46,7 @@ impl TiedChild {
         self.tie.kill_group();
         // By their parents: a program that left the job is still one the child started.
         #[cfg(windows)]
-        crate::cli_runner::kill_process_tree(self.child.id()).await;
+        kill_process_tree(self.child.id()).await;
         let _ = self.child.start_kill();
     }
 
@@ -82,7 +86,7 @@ impl Tie {
             .map_err(|err| io::Error::new(err.kind(), format!("cannot run /bin/sh: {err}")))?;
         let group = shell
             .id()
-            .and_then(crate::cli_runner::child_group)
+            .and_then(child_group)
             .ok_or_else(|| io::Error::other("/bin/sh has no process group"))?;
         Ok(Self {
             shell,
@@ -118,6 +122,14 @@ impl Drop for Tie {
             self.kill_group();
         }
     }
+}
+
+/// The process group id of a child started with `process_group(0)`, or `None` for an id that
+/// is no child's group: `kill(0)` would signal the server's own process group and `kill(-1)`
+/// every process of the user.
+#[cfg(unix)]
+fn child_group(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|group| *group > 1)
 }
 
 /// The job object. Closing its last handle, which the system does for a server that is gone,
@@ -204,8 +216,27 @@ impl Tie {
     }
 }
 
+/// Kills a process with everything it started. `None` (a child already reaped) does nothing.
+#[cfg(windows)]
+async fn kill_process_tree(pid: Option<u32>) {
+    // taskkill says what it killed: with the server's own streams that text would land between the
+    // protocol frames.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(pid) = pid.filter(|pid| *pid != 0) else {
+        return;
+    };
+    let killed = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = tokio::time::timeout(KILL_WAIT, killed).await;
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::TiedChild;
     use crate::util::process_runs;
     use std::process::Stdio;
@@ -233,6 +264,9 @@ mod tests {
     #[test]
     #[ignore = "started by the tests of this module"]
     fn starts_a_program() {
+        // Its output is this test's only: the program would inherit it on Windows and keep it open.
+        #[cfg(windows)]
+        crate::cli_runner::make_std_handles_private();
         let (program, args): (_, &[&str]) = if cfg!(windows) {
             ("ping", &["-n", "30", "127.0.0.1"])
         } else {
@@ -252,21 +286,34 @@ mod tests {
         let _ = started.wait();
     }
 
+    /// The child above as a command that ends with the exit code 3 and leaves its program running.
+    pub(crate) fn leaving_a_program_running() -> Command {
+        let mut command = this_program("starts_a_program");
+        command.env(QUITS, "1");
+        command
+    }
+
+    /// The ids in a line the child above prints: its own and the one of the program it started.
+    pub(crate) fn reported_ids(line: &str) -> Option<[u32; 2]> {
+        let (child, program) = line.split_once("ids ")?.1.split_once(' ')?;
+        Some([child.parse().ok()?, program.parse().ok()?])
+    }
+
     /// Starts the child above, and returns it with its id and the id of the program it started.
     async fn child_and_grandchild(quits: bool) -> (TiedChild, [u32; 2]) {
-        let mut command = this_program("starts_a_program");
-        if quits {
-            command.env(QUITS, "1");
-        }
+        let mut command = if quits {
+            leaving_a_program_running()
+        } else {
+            this_program("starts_a_program")
+        };
         let mut tied = TiedChild::spawn(&mut command).expect("spawn");
         let mut report = BufReader::new(tied.child.stdout.take().expect("stdout")).lines();
-        let pids: Vec<u32> = loop {
+        let pids = loop {
             let line = report.next_line().await.expect("read").expect("the ids");
-            if let Some((_, ids)) = line.split_once("ids ") {
-                break ids.split(' ').map(|id| id.parse().expect("id")).collect();
+            if let Some(pids) = reported_ids(&line) {
+                break pids;
             }
         };
-        let pids: [u32; 2] = pids.try_into().expect("two ids");
         assert!(process_runs(pids[1]), "{pids:?}");
         (tied, pids)
     }
@@ -329,6 +376,18 @@ mod tests {
             missing.err().map(|err| err.kind()),
             Some(std::io::ErrorKind::NotFound)
         );
+    }
+
+    /// Ids that are not a child's own group are never signalled: 0 is the server's own group
+    /// and 1 (as `-1`) every process of the user. Checked on the id mapping, since a call that
+    /// did signal them would end the test run or the whole session.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_childs_own_group_is_signalled() {
+        assert_eq!(super::child_group(0), None);
+        assert_eq!(super::child_group(1), None);
+        assert_eq!(super::child_group(u32::MAX), None);
+        assert_eq!(super::child_group(4242), Some(4242));
     }
 
     /// Windows puts no ended process into a job, but a run that was over that fast is still a run.
