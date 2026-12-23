@@ -18,6 +18,21 @@ const PATH: &str = "{path}";
 const HOME: &str = "~";
 const ZERO_WIDTH_SPACE: char = '\u{200B}';
 
+/// Endings of names whose value is a secret (lower case, `-` read as `_`).
+const SECRET_NAMES: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "access_key",
+    "secret_key",
+    "private_key",
+];
+
 /// Prefixes of well-known credential formats, each followed by at least `MIN_AFTER_PREFIX`
 /// characters when it is a credential.
 const CREDENTIAL_PREFIXES: [&str; 8] = [
@@ -231,6 +246,8 @@ fn redact_credentials(text: &str) -> String {
         has_credential_prefix,
     );
     let text = redact_bearer_values(&text);
+    let text = redact_url_passwords(&text);
+    let text = redact_assigned_values(&text);
     replace_runs(&text, |c| c.is_ascii_alphanumeric(), is_long_mixed_run)
 }
 
@@ -255,6 +272,115 @@ fn replace_runs(text: &str, in_run: fn(char) -> bool, redact: fn(&str) -> bool) 
         push_run(&mut out, &text[start..], redact);
     }
     out
+}
+
+/// Replaces the password in `scheme://user:password@host`.
+fn redact_url_passwords(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(found) = rest.find("://") {
+        let (before, after) = rest.split_at(found + 3);
+        out.push_str(before);
+        rest = after;
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '<' | '>'))
+            .unwrap_or(after.len());
+        if let Some((user_info, _)) = after[..end].rsplit_once('@')
+            && let Some((user, password)) = user_info.split_once(':')
+            && !password.is_empty()
+        {
+            out.push_str(user);
+            out.push(':');
+            out.push_str(REDACTED);
+            rest = &after[user_info.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replaces the value given to a name that says it is a secret: `password=x`, `"api_key": "x"`,
+/// `var token: String = "x"`, `--password x`. Prose stays: a word after `token:` counts only when
+/// it holds a digit, because parsers report an "Unexpected token: ...".
+fn redact_assigned_values(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find(is_name_char) {
+        let start = cursor + offset;
+        let end = start
+            + text[start..]
+                .find(|c| !is_name_char(c))
+                .unwrap_or(text.len() - start);
+        let value = assigned_value(&text[start..end], &text[end..]);
+        let resume = match value {
+            Some((from, to)) => {
+                out.push_str(&text[cursor..end + from]);
+                out.push_str(REDACTED);
+                end + to
+            }
+            None => {
+                out.push_str(&text[cursor..end]);
+                end
+            }
+        };
+        cursor = resume;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Where the value assigned to `name` lies in the text `after` it; `None` when the name is no
+/// secret's or nothing is assigned to it.
+fn assigned_value(name: &str, after: &str) -> Option<(usize, usize)> {
+    let lower = name.to_lowercase().replace('-', "_");
+    let word = SECRET_NAMES.iter().find(|word| lower.ends_with(*word))?;
+    let skip_spaces =
+        |at: usize| at + (after[at..].len() - after[at..].trim_start_matches([' ', '\t']).len());
+    // The closing quote of a quoted name, as in JSON.
+    let quoted_name = after.starts_with(['"', '\'']);
+    let mut at = skip_spaces(usize::from(quoted_name));
+    let mut typed = false;
+    if after[at..].starts_with(":=") {
+        at += 2;
+    } else if after[at..].starts_with(':') {
+        at += 1;
+        // A declaration: the value stands after the type.
+        let type_start = skip_spaces(at);
+        let type_end = type_start
+            + after[type_start..]
+                .find(|c: char| !is_name_char(c))
+                .unwrap_or(after.len() - type_start);
+        let equals = skip_spaces(type_end);
+        if type_end > type_start
+            && after[equals..].starts_with('=')
+            && !after[equals..].starts_with("==")
+        {
+            at = equals + 1;
+        } else {
+            typed = true;
+        }
+    } else if after[at..].starts_with('=') && !after[at..].starts_with("==") {
+        at += 1;
+    } else if !(name.starts_with("--") && at > 0 && !after[at..].starts_with('-')) {
+        return None;
+    }
+    let from = skip_spaces(at);
+    let value = &after[from..];
+    if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        let inner = &value[1..];
+        let length = inner.find([quote, '\n']).unwrap_or(inner.len());
+        return (length > 0 && !inner.starts_with(REDACTED))
+            .then_some((from + 1, from + 1 + length));
+    }
+    let length = value
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | ')' | ']' | '"' | '\''))
+        .unwrap_or(value.len());
+    let value = &value[..length];
+    let plain = value.is_empty()
+        || value.starts_with(REDACTED)
+        || matches!(value, "true" | "false" | "null" | "String" | "TYPE_STRING")
+        || (typed && *word == "token" && !value.chars().any(|c| c.is_ascii_digit()));
+    (!plain).then_some((from, from + length))
 }
 
 /// Replaces the value that follows the word `Bearer`.
@@ -606,6 +732,42 @@ mod tests {
     }
 
     #[test]
+    fn a_value_given_to_a_secret_name_is_replaced() {
+        for (text, clean) in [
+            ("password=hunter2", "password={redacted}"),
+            (
+                "with DB_PASSWORD = hunter2, then",
+                "with DB_PASSWORD = {redacted}, then",
+            ),
+            ("dbPassword: hunter", "dbPassword: {redacted}"),
+            ("{\"api_key\": \"ab cd\"}", "{\"api_key\": \"{redacted}\"}"),
+            (
+                "var token: String = \"abc\"",
+                "var token: String = \"{redacted}\"",
+            ),
+            ("var secret := 'abc'", "var secret := '{redacted}'"),
+            (
+                "--password hunter2 --port 1",
+                "--password {redacted} --port 1",
+            ),
+            ("x-api-key: k9", "x-api-key: {redacted}"),
+            (
+                "?user=me&access_token=k9&page=2",
+                "?user=me&access_token={redacted}&page=2",
+            ),
+            ("token: k9", "token: {redacted}"),
+            (
+                "https://me:hunter2@example.org/x",
+                "https://me:{redacted}@example.org/x",
+            ),
+            ("password=\"never closed", "password=\"{redacted}"),
+        ] {
+            assert_eq!(redact_credentials(text), clean, "{text}");
+            assert_eq!(redact_credentials(clean), clean, "{clean}");
+        }
+    }
+
+    #[test]
     fn ordinary_identifiers_and_ids_survive_the_credential_rule() {
         for text in [
             "abcdefghijklmnopqrstuvwxyzabcdef",
@@ -614,6 +776,12 @@ mod tests {
             "res://levels/very_long_level_name_with_digits_1234567890_abcdefghijklmnop.tscn",
             "task-queue and mask-abcdefgh12345678",
             "sk-short",
+            "Unexpected token: end of file",
+            "the password is wrong",
+            "password == \"\" and secret=",
+            "max_tokens=5, keyboard: Space, key: E",
+            "password: true",
+            "http://127.0.0.1:9080/a",
             "godot_set_node_properties",
             "Bearer",
         ] {
