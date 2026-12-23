@@ -124,7 +124,7 @@ The text stays as it is; clients that do not read `structuredContent` see no cha
 | `SETTING_TYPE` | Editor | A project setting was given a value of another type than it holds. |
 | `DENIED` | Game | The running game refuses this by design (the `script` property, private names, methods that quit, evaluate code, call other methods or free nodes). |
 | `UNSUPPORTED` | Game | The running game cannot do this: it has no window, or no adapter is configured. |
-| `GODOT_ERROR` | Game | An adapter command or state failed with a script error. |
+| `GODOT_ERROR` | Game | An adapter command or state, or the method `godot_game_call` called, failed with a script error; the engine refused what was asked. |
 
 A running game's error also carries its `data`, when it has some, next to `code` and `message`. Other codes may be added; treat an unknown one as a plain failure and read its message.
 

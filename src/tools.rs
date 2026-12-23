@@ -1027,6 +1027,9 @@ fn editor_error_hints(message: &str) -> &'static [&'static str] {
             "BAD_PARAMS" => &[
                 "Fix the parameter the message names; its shape is in the tool's inputSchema from tools/list",
             ],
+            "GODOT_ERROR" => &[
+                "The game's own code or the engine failed, not the request: fix what the message names (data.errors has the stack), and read the game's state again, which may have changed",
+            ],
             _ => &["Read the message; the running game refused the request"],
         };
     }

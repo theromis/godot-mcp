@@ -4018,6 +4018,10 @@ async fn each_failure_class_gets_its_own_hint_and_never_the_generic_one() {
             "function the script has",
         ),
         (
+            r#"{"code":"GODOT_ERROR","message":"Method 'go' raised a script error: Nil."}"#,
+            "stack",
+        ),
+        (
             "No node was added. Unknown property 'nope' on Node2D",
             "godot_get_node_properties",
         ),

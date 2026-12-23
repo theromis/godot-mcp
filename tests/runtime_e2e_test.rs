@@ -6970,7 +6970,12 @@ async fn logger_sees_a_script_error_of_a_called_handler_at_once() {
     let run_id = run_id_of(&started);
 
     let (reply, entries, state) = probe_handler(&tools, &run_id, "plain_script_error").await;
-    assert!(!reply.is_error, "{}", text_of(&reply));
+    assert_eq!(
+        reply.error_code(),
+        Some("GODOT_ERROR"),
+        "{}",
+        text_of(&reply)
+    );
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(
         state["logged_at_return"], 1,
@@ -7003,8 +7008,9 @@ async fn logger_sees_a_script_error_of_a_called_handler_at_once() {
     // caller and ends the caller (`progress` never moves), and the runtime's own dispatch above
     // it goes on and answers.
     let (reply, entries, state) = probe_handler(&tools, &run_id, "plain_awaiting").await;
-    assert!(
-        !reply.is_error,
+    assert_eq!(
+        reply.error_code(),
+        Some("GODOT_ERROR"),
         "the dispatch must survive: {}",
         text_of(&reply)
     );
