@@ -952,6 +952,9 @@ fn editor_code_hints(code: &str) -> Option<&'static [&'static str]> {
             "Pass the res:// path of a scene file (.tscn, .scn or an imported model)",
             "Read a script with godot_read_script",
         ],
+        "LOAD_FAILED" => &[
+            "Fix what the message names (a line of the scene file, a missing file), then open the scene again",
+        ],
         "NO_MAIN_SCENE" => &[
             "Set application/run/main_scene to a scene of the project with godot_set_project_setting (create one with godot_create_scene)",
             "Or pass scene: the res:// path of the scene to run",

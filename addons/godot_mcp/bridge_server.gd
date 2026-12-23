@@ -903,6 +903,9 @@ func open_scene(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void
     if not FileAccess.file_exists(scene_path):
         send_error(peer, cmd_id, "Scene file does not exist: " + scene_path, "NOT_FOUND")
         return
+    if not is_scene_file(scene_path):
+        send_error(peer, cmd_id, "%s is not a scene (nor a file imported as one), so it was not opened" % scene_path, "NOT_A_SCENE")
+        return
 
     var decision: Dictionary = _reload_decision(scene_path, bool(params.get("reload", false)), bool(params.get("discard", false)))
     if decision.has("error"):
@@ -910,6 +913,13 @@ func open_scene(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void
         return
     var dialogs_before: Dictionary = _visible_dialog_texts()
     var reloaded: bool = bool(decision.get("reload", false))
+    if reloaded or not EditorInterface.get_open_scenes().has(scene_path):
+        # Tried here first: a scene that does not load would leave the person with a dialog and
+        # another tab, a reload would close the tab it was to renew, and Godot 4.5 crashes there.
+        var problem: String = _scene_load_problem(scene_path)
+        if not problem.is_empty():
+            send_error(peer, cmd_id, "%s was not opened, because it does not load: %s. The open scenes are as they were; the active one is '%s'." % [scene_path, problem, _edited_scene_path()], "LOAD_FAILED")
+            return
     if reloaded:
         EditorInterface.reload_scene_from_path(scene_path)
     # A reload keeps whichever tab was active; opening a scene that is already open switches
@@ -934,6 +944,59 @@ func open_scene(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void
     send_success(peer, cmd_id, payload)
 
 const MAX_LOAD_ERRORS: int = 50
+
+## Why the scene file does not load, or "" when it does. What it loads is not kept.
+func _scene_load_problem(scene_path: String) -> String:
+    # The editor opens no scene that names a missing file, though it loads without that part.
+    var missing: PackedStringArray = _missing_dependencies(scene_path)
+    if not missing.is_empty():
+        return "it needs files that do not exist: " + ", ".join(missing.slice(0, MAX_LOAD_ERRORS))
+    var logged: LoadErrors = LoadErrors.new()
+    OS.add_logger(logged)
+    var scene: PackedScene = ResourceLoader.load(scene_path, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+    OS.remove_logger(logged)
+    if scene != null and scene.can_instantiate():
+        return ""
+    var problems: Array[String] = logged.messages()
+    if problems.is_empty():
+        return "Godot gave no reason" if scene == null else "it holds no nodes"
+    return "; ".join(problems)
+
+## The files `res_path` names that do not exist. An entry is a path, or "uid::type::path", whose
+## uid leads when the project knows it.
+func _missing_dependencies(res_path: String) -> PackedStringArray:
+    var missing: PackedStringArray = []
+    for entry: String in ResourceLoader.get_dependencies(res_path):
+        var parts: PackedStringArray = entry.split("::")
+        var path: String = parts[-1]
+        if parts[0].begins_with("uid://"):
+            var id: int = ResourceUID.text_to_id(parts[0])
+            if ResourceUID.has_id(id):
+                path = ResourceUID.get_id_path(id)
+        if not path.is_empty() and not ResourceLoader.exists(path):
+            missing.append(path)
+    return missing
+
+## Collects what Godot logs as errors while a scene is loaded. A Logger is called from any
+## thread.
+class LoadErrors extends Logger:
+    var _mutex: Mutex = Mutex.new()
+    var _messages: Array[String] = []
+
+    func _log_error(_function: String, _file: String, _line: int, code: String, rationale: String, _editor_notify: bool, error_type: int, _script_backtraces: Array[ScriptBacktrace]) -> void:
+        if error_type == ERROR_TYPE_WARNING:
+            return
+        var text: String = (rationale if not rationale.is_empty() else code).strip_edges()
+        _mutex.lock()
+        if not _messages.has(text.trim_suffix(".")) and _messages.size() < MAX_LOAD_ERRORS:
+            _messages.append(text.trim_suffix("."))
+        _mutex.unlock()
+
+    func messages() -> Array[String]:
+        _mutex.lock()
+        var copy: Array[String] = _messages.duplicate()
+        _mutex.unlock()
+        return copy
 
 ## Godot reports what it had to fix while loading a scene, such as a node renamed because its
 ## name clashed with a child of an instanced scene, only in its Load Errors dialog: those

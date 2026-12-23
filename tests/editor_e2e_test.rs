@@ -8191,3 +8191,70 @@ async fn play_is_refused_when_there_is_no_scene_to_play() {
         .expect("status");
     assert_eq!(status["running"], false, "{status}");
 }
+
+/// What stopped a scene from opening is in the answer, and the person's tab stays the active one.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_scene_that_does_not_open_says_why_and_leaves_the_active_tab() {
+    const BROKEN: &str =
+        "[gd_scene format=3]\n\n[node name=\"Broken\" type=\"Node\"]\nposition = Vector2(1,\n";
+    const ORPHAN: &str = "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"PackedScene\" path=\"res://gone.tscn\" id=\"1\"]\n\n[node name=\"Orphan\" instance=ExtResource(\"1\")]\n";
+    let editor = start_editor_with(
+        None,
+        "",
+        &[
+            ("broken.tscn", BROKEN),
+            ("orphan.tscn", ORPHAN),
+            (
+                "other.tscn",
+                "[gd_scene format=3]\n\n[node name=\"Other\" type=\"Node\"]\n",
+            ),
+            ("note.gd", "extends Node\n"),
+        ],
+        "",
+    )
+    .await;
+    let bridge = &editor.bridge;
+    for scene in ["res://other.tscn", "res://main.tscn"] {
+        bridge
+            .send_command("open_scene", json!({"scene_path": scene}))
+            .await
+            .expect("open");
+    }
+    for (scene, reason) in [
+        ("res://note.gd", "not a scene"),
+        ("res://broken.tscn", "broken.tscn:5"),
+        ("res://orphan.tscn", "gone.tscn"),
+    ] {
+        let result = bridge
+            .send_command("open_scene", json!({"scene_path": scene}))
+            .await;
+        expect_error(result, reason);
+        let open = bridge
+            .send_command("get_open_scenes", json!({}))
+            .await
+            .expect("open scenes");
+        assert_eq!(open["active_scene"], "res://main.tscn", "{scene}: {open}");
+        let count = open["open_scenes"].as_array().map_or(0, Vec::len);
+        assert_eq!(count, 2, "{scene}: {open}");
+    }
+    // A scene that is open and whose file broke since then.
+    std::fs::write(editor.project.join("other.tscn"), BROKEN).expect("break the scene");
+    let reload = bridge
+        .send_command(
+            "open_scene",
+            json!({"scene_path": "res://other.tscn", "reload": true}),
+        )
+        .await;
+    expect_error(reload, "other.tscn:5");
+    let open = bridge
+        .send_command("get_open_scenes", json!({}))
+        .await
+        .expect("open scenes");
+    assert_eq!(open["active_scene"], "res://main.tscn", "{open}");
+    assert_eq!(
+        open["open_scenes"],
+        json!(["res://main.tscn", "res://other.tscn"]),
+        "{open}"
+    );
+}
