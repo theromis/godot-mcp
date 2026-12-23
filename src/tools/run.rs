@@ -1,6 +1,7 @@
 //! Starting, watching and stopping runs of the project: the editor's Play mode and managed
 //! game processes.
 
+use super::authoring::read_settings;
 use super::{
     ToolManager, bridge_error_result, game, list_paths, str_arg, string_list, user_args_of,
     with_notice,
@@ -41,6 +42,110 @@ impl StaleImports {
             ),
         }
     }
+}
+
+const MAIN_SCENE: &str = "application/run/main_scene";
+
+/// The refusal of a run that has no scene to start: Godot would only show a message box, and
+/// wait behind it on the desktop, also when it runs headless on Windows. What only Godot can
+/// tell, such as the file behind a uid, is left to it.
+fn scene_problem(project: &Path, scene: Option<&str>) -> Option<ToolResult> {
+    const SET_MAIN: &str = "Set application/run/main_scene to a scene of the project with godot_set_project_setting (create one with godot_create_scene)";
+    const PASS_SCENE: &str = "Or pass scene: the res:// path of the scene to run";
+    if let Some(scene) = scene {
+        let (code, problem) = scene_file_problem(project, scene)?;
+        let message = format!("The game was not started: {problem}");
+        return Some(
+            ToolResult::error(
+                message.clone(),
+                &[
+                    "Pass scene: the res:// path of a scene file (.tscn, .scn or an imported model)",
+                    "Leave scene out to run the project's main scene",
+                ],
+            )
+            .with_error_code(code, &message, None),
+        );
+    }
+    // override.cfg is read after project.godot, and a key such as run/main_scene.windows holds
+    // on one platform only: one value that can work is enough.
+    let mut main_scenes: Vec<String> = Vec::new();
+    for file in ["project.godot", "override.cfg"] {
+        let text = std::fs::read_to_string(project.join(file)).unwrap_or_default();
+        if !read_settings(&text, "application/config/project_settings_override")
+            .as_object()?
+            .is_empty()
+        {
+            return None;
+        }
+        for (key, value) in read_settings(&text, MAIN_SCENE).as_object()? {
+            let named = key.strip_prefix(MAIN_SCENE).unwrap_or_default();
+            if (named.is_empty() || named.starts_with('.'))
+                && let Some(value) = value.as_str().filter(|value| !value.is_empty())
+            {
+                main_scenes.push(value.to_string());
+            }
+        }
+    }
+    if main_scenes.is_empty() {
+        let message = "The game was not started: the project has no main scene (application/run/main_scene), and the call names no scene";
+        return Some(
+            ToolResult::error(message, &[SET_MAIN, PASS_SCENE]).with_error_code(
+                "NO_MAIN_SCENE",
+                message,
+                None,
+            ),
+        );
+    }
+    let mut problems = main_scenes.iter().map(|main| {
+        main.starts_with("res://")
+            .then(|| scene_file_problem(project, main))
+            .flatten()
+    });
+    let (_, problem) = problems.next()??;
+    if problems.any(|problem| problem.is_none()) {
+        return None;
+    }
+    let message = format!("The game was not started: its main scene cannot run: {problem}");
+    Some(
+        ToolResult::error(message.clone(), &[SET_MAIN, PASS_SCENE]).with_error_code(
+            "NO_MAIN_SCENE",
+            &message,
+            None,
+        ),
+    )
+}
+
+/// Why the file `scene` names is no scene Godot can start, if that is certain.
+/// The error code comes with it.
+fn scene_file_problem(project: &Path, scene: &str) -> Option<(&'static str, String)> {
+    let file = match resolve_in_project(project, scene) {
+        Ok(file) => file,
+        Err(problem) => return Some(("BAD_PARAMS", problem.to_string())),
+    };
+    if !file.is_file() {
+        return Some(("NOT_FOUND", format!("{scene} does not exist")));
+    }
+    let extension = file
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    // A .res file can hold a scene; an imported file says in its sidecar what it became.
+    if ["tscn", "scn", "res"].contains(&extension.as_str()) {
+        return None;
+    }
+    let mut sidecar = file.into_os_string();
+    sidecar.push(".import");
+    let imported = std::fs::read_to_string(sidecar).unwrap_or_default();
+    if imported
+        .lines()
+        .any(|line| line.trim() == "type=\"PackedScene\"")
+    {
+        return None;
+    }
+    Some((
+        "NOT_A_SCENE",
+        format!("{scene} is not a scene (nor a file imported as one)"),
+    ))
 }
 
 impl ToolManager {
@@ -147,6 +252,9 @@ impl ToolManager {
             },
             None => None,
         };
+        if let Some(refused) = scene_problem(&path, scene) {
+            return refused;
+        }
         let mut movie_folder_made = false;
         if let Some(movie) = &movie {
             match movie.prepare(&path) {

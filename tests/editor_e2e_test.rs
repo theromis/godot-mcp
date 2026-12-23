@@ -8155,3 +8155,39 @@ async fn a_script_that_does_not_fit_the_node_is_refused() {
         assert!(said.contains("does not compile"), "{answer}");
     }
 }
+
+/// Play with nothing to play only opens a dialog in the editor, so the call is refused instead.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn play_is_refused_when_there_is_no_scene_to_play() {
+    let editor = start_editor_with(None, "", &[("note.gd", "extends Node\n")], "").await;
+    let bridge = &editor.bridge;
+    let run = |params: Value| bridge.send_command("run_project", params);
+
+    expect_error(
+        run(json!({"scene_path": "res://note.gd"})).await,
+        "not a scene",
+    );
+    expect_error(
+        run(json!({"scene_path": "res://missing.tscn"})).await,
+        "does not exist",
+    );
+    for (main_scene, problem) in [
+        ("", "no main scene"),
+        ("res://missing.tscn", "res://missing.tscn"),
+    ] {
+        bridge
+            .send_command(
+                "set_project_setting",
+                json!({"key": "application/run/main_scene", "value": main_scene}),
+            )
+            .await
+            .expect("set the main scene");
+        expect_error(run(json!({})).await, problem);
+    }
+    let status = bridge
+        .send_command("get_run_status", json!({}))
+        .await
+        .expect("status");
+    assert_eq!(status["running"], false, "{status}");
+}

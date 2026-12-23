@@ -35,6 +35,22 @@ pub fn project_dir() -> tempfile::TempDir {
     dir
 }
 
+/// Like `project_dir`, with a main scene, without which a run is refused.
+pub fn runnable_project_dir() -> tempfile::TempDir {
+    let dir = project_dir();
+    std::fs::write(
+        dir.path().join("project.godot"),
+        "config_version=5\n\n[application]\n\nconfig/name=\"Test\"\nrun/main_scene=\"res://main.tscn\"\n",
+    )
+    .expect("write project.godot");
+    std::fs::write(
+        dir.path().join("main.tscn"),
+        "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n",
+    )
+    .expect("write main.tscn");
+    dir
+}
+
 /// A stand-in for the Godot executable that writes noise to stdout and stderr, like a real
 /// game process would.
 pub fn fake_godot(dir: &Path) -> PathBuf {

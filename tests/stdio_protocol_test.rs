@@ -282,7 +282,7 @@ async fn run_script_sends_no_progress_to_a_client_that_did_not_ask() {
 
 #[tokio::test]
 async fn cli_fallback_keeps_stdout_clean() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let fake = fake_godot(project.path());
     let mut session = Session::start(free_port(), &fake).await;
 
@@ -976,7 +976,7 @@ async fn removing_a_setting_through_an_addon_without_remove_asks_to_update_it() 
 /// it exists yet, and allows nothing beside it.
 #[tokio::test]
 async fn a_relative_recordings_folder_starts_at_the_server_s_working_directory() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, record) = common::recording_godot(project.path());
     let mut session = Session::start_with_env(
         free_port(),

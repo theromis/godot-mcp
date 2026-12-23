@@ -648,7 +648,7 @@ async fn rejects_a_project_path_without_project_godot() {
 
 #[tokio::test]
 async fn run_project_warns_when_an_imported_source_is_newer_than_its_cache() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let root = project.path();
     std::fs::create_dir_all(root.join("shaders")).unwrap();
     std::fs::create_dir_all(root.join(".godot/imported")).unwrap();
@@ -1076,7 +1076,7 @@ async fn launch_editor_without_any_project_asks_for_project_path() {
 
 #[tokio::test]
 async fn run_project_without_an_editor_runs_the_working_directory_project() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let godot = fake_godot(project.path());
 
     let result = manager_in(project.path(), godot)
@@ -2473,7 +2473,7 @@ async fn editor_runtime_without_a_running_game_does_not_send_input() {
 
 #[tokio::test]
 async fn forced_process_mode_does_not_claim_the_editor_is_offline() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let result = manager_in(project.path(), fake_godot(project.path()))
         .call_tool("godot_run_project", json!({"mode":"process"}))
         .await;
@@ -2502,7 +2502,7 @@ async fn a_held_run_needs_the_process_mode() {
 
 #[tokio::test]
 async fn a_held_run_starts_the_engine_at_the_projects_tick_rate() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, record) = recording_godot(project.path());
 
     // The manager stops the games it started when it is dropped, so it lives until the file is read.
@@ -2526,10 +2526,10 @@ async fn a_held_run_starts_the_engine_at_the_projects_tick_rate() {
 
 #[tokio::test]
 async fn a_held_run_follows_a_project_that_sets_its_own_tick_rate() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     std::fs::write(
         project.path().join("project.godot"),
-        "config_version=5\n\n[physics]\n\ncommon/physics_ticks_per_second=30\n",
+        "config_version=5\n\n[application]\n\nrun/main_scene=\"res://main.tscn\"\n\n[physics]\n\ncommon/physics_ticks_per_second=30\n",
     )
     .unwrap();
     let (godot, record) = recording_godot(project.path());
@@ -2554,7 +2554,7 @@ async fn a_held_run_follows_a_project_that_sets_its_own_tick_rate() {
 
 #[tokio::test]
 async fn a_run_that_is_not_held_gets_no_fixed_rate_and_no_game_arguments() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, record) = recording_godot(project.path());
 
     // The manager stops the games it started when it is dropped, so it lives until the file is read.
@@ -2571,7 +2571,7 @@ async fn a_run_that_is_not_held_gets_no_fixed_rate_and_no_game_arguments() {
 
 #[tokio::test]
 async fn the_answer_of_a_process_run_says_whether_the_game_is_held() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, _record) = recording_godot(project.path());
     let tools = manager_in(project.path(), godot);
 
@@ -2607,7 +2607,7 @@ async fn the_answer_of_a_process_run_says_whether_the_game_is_held() {
 
 #[tokio::test]
 async fn user_args_are_placed_after_the_engine_separator_and_shown_in_status() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, record) = recording_godot(project.path());
     let tools = manager_in(project.path(), godot);
     let result = Arc::clone(&tools)
@@ -2642,7 +2642,7 @@ async fn user_args_are_placed_after_the_engine_separator_and_shown_in_status() {
 
 #[tokio::test]
 async fn user_args_stay_behind_the_same_separator_when_the_run_is_held() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, record) = recording_godot(project.path());
     let tools = manager_in(project.path(), godot);
     let result = Arc::clone(&tools)
@@ -3714,7 +3714,7 @@ fn run_in(status: &Value, id: &str) -> Value {
 
 #[tokio::test]
 async fn a_finished_run_keeps_its_exit_code_and_says_who_ended_it() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let tools = tempfile::tempdir().expect("tools dir");
 
     let by_itself = manager_in(project.path(), common::exiting_godot(tools.path(), 3));
@@ -3763,7 +3763,7 @@ fn run_state_bridge(playing: bool) -> impl Fn(&Value) -> common::Reply + Send + 
 
 #[tokio::test]
 async fn stop_without_a_run_id_stops_every_run_and_says_what_it_stopped() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let tools = tempfile::tempdir().expect("tools dir");
     let bridge = common::MockBridge::start(run_state_bridge(false)).await;
     let manager = Arc::new(
@@ -3908,7 +3908,7 @@ async fn a_position_below_the_first_is_refused_before_any_language_server_is_ask
 
 #[tokio::test]
 async fn a_breakpoint_location_is_a_res_path_inside_the_project() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let tools = tempfile::tempdir().expect("tools dir");
     let manager = manager_in(project.path(), common::sleeping_godot(tools.path()));
     let _run = start_fake_run(&manager, project.path()).await;
@@ -5801,6 +5801,11 @@ async fn creates_project_without_engine_and_preserves_existing_work() {
         std::fs::read_to_string(dir.path().join("AGENTS.md")).expect("docs"),
         "keep"
     );
+    // A project without a main scene cannot be run, so the answer says what is missing.
+    let answer: Value = serde_json::from_str(&text(&result)).expect("json answer");
+    let next = answer["next_step"].as_str().unwrap_or_default();
+    assert!(next.contains("main scene"), "{answer}");
+    assert!(next.contains("godot_set_project_setting"), "{answer}");
     let second = call("godot_create_project", args).await;
     assert!(second.is_error);
     assert_eq!(
@@ -10540,7 +10545,7 @@ async fn project_setting_without_an_editor_reads_value_text_with_the_real_engine
 
 #[tokio::test]
 async fn a_movie_run_puts_movie_maker_before_the_separator_and_user_args_after_it() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, record) = recording_godot(project.path());
     let tools = manager_in(project.path(), godot);
     let result = Arc::clone(&tools)
@@ -10593,7 +10598,7 @@ async fn a_movie_run_puts_movie_maker_before_the_separator_and_user_args_after_i
 
 #[tokio::test]
 async fn a_movie_run_defaults_to_sixty_frames_a_second_without_a_frame_limit() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, record) = recording_godot(project.path());
     let tools = manager_in(project.path(), godot);
     let result = Arc::clone(&tools)
@@ -10613,7 +10618,7 @@ async fn a_movie_run_defaults_to_sixty_frames_a_second_without_a_frame_limit() {
 
 #[tokio::test]
 async fn a_movie_request_that_cannot_be_recorded_is_refused_before_godot_starts() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let outside = tempfile::tempdir().expect("outside");
     let (godot, record) = recording_godot(project.path());
     let tools = manager_in(project.path(), godot);
@@ -10689,7 +10694,7 @@ async fn a_movie_request_that_cannot_be_recorded_is_refused_before_godot_starts(
 
 #[tokio::test]
 async fn a_movie_outside_the_project_needs_the_folder_the_person_allowed() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let allowed = tempfile::tempdir().expect("allowed");
     let (godot, record) = recording_godot(project.path());
     let tools = Arc::new(
@@ -10732,7 +10737,7 @@ async fn a_movie_outside_the_project_needs_the_folder_the_person_allowed() {
 
 #[tokio::test]
 async fn the_allowed_recordings_folder_is_created_when_it_does_not_exist_yet() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let parent = tempfile::tempdir().expect("parent");
     let allowed = parent.path().join("movies");
     let (godot, record) = recording_godot(project.path());
@@ -10775,7 +10780,7 @@ async fn the_allowed_recordings_folder_is_created_when_it_does_not_exist_yet() {
 /// and not through a link beside the missing folder.
 #[tokio::test]
 async fn a_refused_movie_path_does_not_create_the_recordings_folder() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let parent = tempfile::tempdir().expect("parent");
     let allowed = parent.path().join("movies").join("shorts");
     let (godot, record) = recording_godot(project.path());
@@ -10857,7 +10862,7 @@ async fn a_missing_recordings_folder_is_recognized_in_any_spelling() {
         spellings.push((real.join("two"), link.join("two")));
     }
     for (allowed, requested) in spellings {
-        let project = project_dir();
+        let project = common::runnable_project_dir();
         let (godot, record) = recording_godot(project.path());
         let tools = Arc::new(
             ToolManager::new(BridgeClient::new(free_port()), CliRunner::new(godot))
@@ -10880,7 +10885,7 @@ async fn a_missing_recordings_folder_is_recognized_in_any_spelling() {
 /// `..`, which a requested path may not contain.
 #[tokio::test]
 async fn the_recordings_folder_a_refusal_names_can_be_recorded_into() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let parent = tempfile::tempdir().expect("parent");
     let game = parent.path().join("game");
     std::fs::create_dir(&game).expect("game folder");
@@ -10916,7 +10921,7 @@ async fn the_recordings_folder_a_refusal_names_can_be_recorded_into() {
 
 #[tokio::test]
 async fn an_earlier_recording_is_replaced_only_when_asked() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let (godot, record) = recording_godot(project.path());
     let tools = manager_in(project.path(), godot);
     std::fs::create_dir_all(project.path().join("movies")).unwrap();
@@ -11411,7 +11416,7 @@ async fn a_setting_that_would_become_another_number_is_refused_with_and_without_
 /// anything. `a.txt:b.tscn` used to be "created" as a hidden stream of `a.txt` on Windows.
 #[tokio::test]
 async fn a_new_file_gets_a_name_every_system_reads_as_written() {
-    let project = project_dir();
+    let project = common::runnable_project_dir();
     let root = project.path();
     std::fs::write(root.join("a.txt"), "keep").expect("a.txt");
     std::fs::create_dir(root.join("zones")).expect("zones");
@@ -11530,5 +11535,184 @@ async fn a_new_project_is_not_made_in_a_folder_named_like_a_device() {
             text(&refused)
         );
         assert_eq!(walk(parent.path()), Vec::<PathBuf>::new(), "{folder}");
+    }
+}
+
+/// The names of a project's files with what they hold.
+type Files<'a> = &'a [(&'a str, &'a str)];
+
+/// A project that holds `files`, with `settings` in its `[application]` section.
+fn project_with(settings: &str, files: Files) -> tempfile::TempDir {
+    let project = tempfile::tempdir().expect("temp project");
+    let all = [(
+        "project.godot",
+        format!("config_version=5\n\n[application]\n\nconfig/name=\"Test\"\n{settings}\n"),
+    )]
+    .into_iter()
+    .chain(files.iter().map(|(name, body)| (*name, body.to_string())));
+    for (name, body) in all {
+        let file = project.path().join(name);
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("mkdir");
+        std::fs::write(file, body).expect("write a project file");
+    }
+    project
+}
+
+#[tokio::test]
+async fn a_run_without_a_scene_to_start_is_refused_before_godot_starts() {
+    const SCENE: &str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n";
+    const TEXTURE: &str = "[remap]\n\nimporter=\"texture\"\ntype=\"CompressedTexture2D\"\n";
+    let main_scene = "run/main_scene=\"res://main.tscn\"";
+    let with_main: &[(&str, &str)] = &[("main.tscn", SCENE)];
+    let cases: &[(&str, Files, Value, &str)] = &[
+        ("", &[], json!({}), "no main scene"),
+        ("run/main_scene=\"\"", &[], json!({}), "no main scene"),
+        (main_scene, &[], json!({}), "res://main.tscn"),
+        (
+            main_scene,
+            with_main,
+            json!({"scene": "res://levels/two.tscn"}),
+            "does not exist",
+        ),
+        (
+            main_scene,
+            &[("main.tscn", SCENE), ("player.gd", "extends Node\n")],
+            json!({"scene": "res://player.gd"}),
+            "not a scene",
+        ),
+        (
+            main_scene,
+            &[("a.png", "x"), ("a.png.import", TEXTURE)],
+            json!({"scene": "res://a.png"}),
+            "not a scene",
+        ),
+    ];
+    for (settings, files, arguments, expected) in cases {
+        for mode in ["process", "auto"] {
+            let project = project_with(settings, files);
+            let engine = tempfile::tempdir().expect("engine dir");
+            let (godot, record) = common::recording_godot(engine.path());
+            let mut arguments = arguments.clone();
+            arguments["mode"] = json!(mode);
+            let result = manager_in(project.path(), godot)
+                .call_tool("godot_run_project", arguments.clone())
+                .await;
+            let message = text(&result);
+            assert!(result.is_error, "{settings} {arguments}: {message}");
+            assert!(message.contains(expected), "{arguments}: {message}");
+            assert!(result.error_code().is_some(), "{message}");
+            assert!(!record.exists(), "Godot was started for {arguments}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_run_starts_with_every_kind_of_scene_godot_can_start() {
+    const SCENE: &str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n";
+    const MODEL: &str = "[remap]\n\nimporter=\"scene\"\ntype=\"PackedScene\"\n";
+    let cases: &[(&str, Files, Value)] = &[
+        (
+            "run/main_scene=\"res://main.tscn\"",
+            &[("main.tscn", SCENE)],
+            json!({}),
+        ),
+        // Only Godot knows which file a uid names.
+        ("run/main_scene=\"uid://cpond\"", &[], json!({})),
+        (
+            "run/main_scene.editor=\"res://main.tscn\"",
+            &[("main.tscn", SCENE)],
+            json!({}),
+        ),
+        (
+            "",
+            &[
+                (
+                    "override.cfg",
+                    "[application]\n\nrun/main_scene=\"res://main.tscn\"\n",
+                ),
+                ("main.tscn", SCENE),
+            ],
+            json!({}),
+        ),
+        (
+            "",
+            &[("main.tscn", SCENE)],
+            json!({"scene": "res://main.tscn"}),
+        ),
+        (
+            "",
+            &[("ship.glb", "x"), ("ship.glb.import", MODEL)],
+            json!({"scene": "res://ship.glb"}),
+        ),
+    ];
+    for (settings, files, arguments) in cases {
+        let project = project_with(settings, files);
+        let mut arguments = arguments.clone();
+        arguments["mode"] = json!("process");
+        let result = manager_in(project.path(), fake_godot(project.path()))
+            .call_tool("godot_run_project", arguments)
+            .await;
+        assert!(!result.is_error, "{settings} {files:?}: {}", text(&result));
+    }
+}
+
+#[tokio::test]
+async fn run_script_follows_a_base_that_is_an_inner_class() {
+    const LIBRARY: &str = "class_name Library extends RefCounted\n\nconst Alias = preload(\"res://loop.gd\")\n\nclass Plain:\n\tvar a = 1\n\nclass Widget extends Node:\n\tclass Deep extends Widget:\n\t\tpass\n\nclass Loop extends SceneTree:\n\tpass\n\nclass Late:\n\t# The base may stand in the body.\n\textends MainLoop\n\nclass ByAlias extends Alias:\n\tpass\n";
+    let refused = [
+        (
+            "extends \"res://library.gd\".Widget",
+            "Widget in res://library.gd extends Node",
+        ),
+        (
+            "extends \"library.gd\".Widget.Deep",
+            "Widget in res://library.gd extends Node",
+        ),
+        ("extends \"res://library.gd\".Plain", "extends RefCounted"),
+        (
+            "extends Library.Widget",
+            "Widget in res://library.gd extends Node",
+        ),
+    ];
+    let started = [
+        "extends \"res://library.gd\".Loop",
+        "extends \"res://library.gd\".Late",
+        "extends Library.Loop",
+        // What the check cannot follow is left to Godot.
+        "extends \"res://library.gd\".ByAlias",
+        "extends \"res://library.gd\".Missing",
+    ];
+    let run = |header: &'static str| async move {
+        let project = project_with(
+            "",
+            &[
+                ("library.gd", LIBRARY),
+                ("loop.gd", "extends SceneTree\n"),
+                (
+                    ".godot/global_script_class_cache.cfg",
+                    "list=[{\n\"base\": &\"RefCounted\",\n\"class\": &\"Library\",\n\"path\": \"res://library.gd\"\n}]\n",
+                ),
+                ("tool.gd", &format!("{header}\n")),
+            ],
+        );
+        let engine = tempfile::tempdir().expect("engine dir");
+        let (godot, record) = common::recording_godot(engine.path());
+        let result = manager_in(project.path(), godot)
+            .call_tool(
+                "godot_run_script",
+                json!({"script": "res://tool.gd", "timeout_seconds": 20}),
+            )
+            .await;
+        (text(&result), record.exists())
+    };
+    for (header, reason) in refused {
+        let (message, ran) = run(header).await;
+        assert!(!ran, "{header}: Godot was started: {message}");
+        assert!(message.contains(reason), "{header}: {message}");
+        assert!(message.contains("not SceneTree or MainLoop"), "{message}");
+    }
+    for header in started {
+        let (message, ran) = run(header).await;
+        assert!(ran, "{header}: {message}");
     }
 }

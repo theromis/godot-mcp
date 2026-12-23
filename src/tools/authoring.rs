@@ -158,8 +158,13 @@ fn create_project(args: &Value) -> ToolResult {
     );
     match create_new_file(&target, &body) {
         Ok(()) => ToolResult::text(
-            json!({"project_path": directory, "created": "res://project.godot", "name": name})
-                .to_string(),
+            json!({
+                "project_path": directory,
+                "created": "res://project.godot",
+                "name": name,
+                "next_step": "The project has no main scene, so it cannot be run yet: create a scene with godot_create_scene, then set application/run/main_scene to it with godot_set_project_setting (or name a scene in godot_run_project).",
+            })
+            .to_string(),
         ),
         Err(error) => ToolResult::error(
             format!("Cannot create project.godot (existing projects are never replaced): {error}"),
@@ -1669,7 +1674,7 @@ fn plain_value(stored: &str) -> String {
     stored.to_string()
 }
 
-fn read_settings(text: &str, prefix: &str) -> Value {
+pub(super) fn read_settings(text: &str, prefix: &str) -> Value {
     let lines: Vec<&str> = text.lines().collect();
     let (_, entries) = layout(&lines);
     let mut settings = serde_json::Map::new();

@@ -1773,8 +1773,19 @@ func run_project(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> voi
         if not FileAccess.file_exists(scene_path):
             send_error(peer, cmd_id, "Scene file does not exist: " + scene_path, "NOT_FOUND")
             return
+        if not is_scene_file(scene_path):
+            send_error(peer, cmd_id, "%s is not a scene (nor a file imported as one), so nothing was played" % scene_path, "NOT_A_SCENE")
+            return
         EditorInterface.play_custom_scene(scene_path)
     else:
+        # Without a main scene the editor only opens a dialog that asks a person for one.
+        var main_scene: String = str(ProjectSettings.get_setting_with_override("application/run/main_scene"))
+        if main_scene.is_empty():
+            send_error(peer, cmd_id, "Nothing was played: the project has no main scene (application/run/main_scene), and the call names no scene", "NO_MAIN_SCENE")
+            return
+        if not ResourceLoader.exists(main_scene):
+            send_error(peer, cmd_id, "Nothing was played: the project's main scene does not exist: " + main_scene, "NO_MAIN_SCENE")
+            return
         EditorInterface.play_main_scene()
 
     send_success(peer, cmd_id, {
@@ -1793,6 +1804,14 @@ func get_run_status(peer: WebSocketPeer, cmd_id: String) -> void:
     })
 
 # --- Resources -------------------------------------------------------------------------
+
+## True for a file Godot can open and play as a scene: a scene file, or one imported as a scene.
+func is_scene_file(res_path: String) -> bool:
+    var sidecar: String = res_path + ".import"
+    if FileAccess.file_exists(sidecar):
+        var config: ConfigFile = ConfigFile.new()
+        return config.load(sidecar) == OK and str(config.get_value("remap", "type", "")) == "PackedScene"
+    return res_path.get_extension().to_lower() in ResourceLoader.get_recognized_extensions_for_type("PackedScene")
 
 func is_importable(res_path: String) -> bool:
     return res_path.get_extension().to_lower() in IMPORTED_EXTENSIONS or FileAccess.file_exists(res_path + ".import")

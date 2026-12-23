@@ -41,6 +41,8 @@ fn godot_path() -> PathBuf {
 }
 
 /// The minor version of the Godot build the tests run with: `4.7.2.stable.official.abc` is 7.
+/// For a test whose expectation really differs between versions; none needs it today.
+#[allow(dead_code)]
 fn godot_minor() -> u32 {
     let output = std::process::Command::new(godot_path())
         .arg("--version")
@@ -5790,30 +5792,16 @@ async fn run_script_reports_a_script_that_godot_could_not_load() {
         "extends SceneTree\n\nfunc _initialize() -> void:\n\tvar x =\n\tquit(0)\n",
     )
     .unwrap();
-    // A script that extends an inner class of another script (extends "lib.gd".Inner) is not followed by
-    // the base check. Godot 4.8 refuses it with exit code 0, but 4.5, 4.6 and 4.7 start it and wait
-    // until the timeout, so only 4.8 and later run that case.
-    let inner_case = godot_minor() >= 8;
-    if inner_case {
-        std::fs::write(
-            root.join("scripts/lib.gd"),
-            "extends RefCounted
-
-class Inner extends Node:
-	pass
-",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("scripts/inner_base.gd"),
-            "extends \"res://scripts/lib.gd\".Inner
-
-func _init() -> void:
-	print(\"RAN\")
-",
-        )
-        .unwrap();
-    }
+    std::fs::write(
+        root.join("scripts/lib.gd"),
+        "extends RefCounted\n\nclass Inner extends Node:\n\tpass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scripts/inner_base.gd"),
+        "extends \"res://scripts/lib.gd\".Inner\n\nfunc _init() -> void:\n\tprint(\"RAN\")\n",
+    )
+    .unwrap();
     std::fs::write(
         root.join("scripts/node.gd"),
         "extends Node\n\nfunc _init() -> void:\n\tprint(\"RAN\")\n",
@@ -5841,20 +5829,16 @@ func _init() -> void:
         "{broken_text}"
     );
 
-    if inner_case {
-        let inner = run("res://scripts/inner_base.gd").await;
-        let inner_text = text_of(&inner);
-        assert!(inner.is_error, "{inner_text}");
-        assert!(
-            inner_text.contains("did not run")
-                && inner_text.contains("doesn't inherit from SceneTree or MainLoop"),
-            "{inner_text}"
-        );
-        assert!(
-            !inner_text.contains("\"script_errors\": []"),
-            "{inner_text}"
-        );
-    }
+    // Godot waits for ever after it refused a script by its base, on Windows behind a message
+    // box, so the server finds out first.
+    let inner = run("res://scripts/inner_base.gd").await;
+    let inner_text = text_of(&inner);
+    assert!(inner.is_error, "{inner_text}");
+    assert!(
+        inner_text.contains("Inner in res://scripts/lib.gd extends Node, not SceneTree")
+            && !inner_text.contains("exit_code"),
+        "{inner_text}"
+    );
 
     let node = run("res://scripts/node.gd").await;
     let node_text = text_of(&node);

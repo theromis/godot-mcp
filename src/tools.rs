@@ -948,6 +948,14 @@ fn editor_code_hints(code: &str) -> Option<&'static [&'static str]> {
             "Run the MCP server and the Godot editor as the same OS user, or set the same GODOT_MCP_TOKEN for both",
         ],
         "NO_SCENE" => &["Open a scene first with godot_open_scene"],
+        "NOT_A_SCENE" => &[
+            "Pass the res:// path of a scene file (.tscn, .scn or an imported model)",
+            "Read a script with godot_read_script",
+        ],
+        "NO_MAIN_SCENE" => &[
+            "Set application/run/main_scene to a scene of the project with godot_set_project_setting (create one with godot_create_scene)",
+            "Or pass scene: the res:// path of the scene to run",
+        ],
         "UNSAVED_CHANGES" => &[
             "Save the script in the editor (Ctrl+S) or discard its changes, then call godot_read_script again and repeat the edit",
         ],
