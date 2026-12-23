@@ -264,7 +264,7 @@ fn write_outputs(
     Ok(json!({
         "png": res_display(project, png_file),
         "json": res_display(project, &json_file),
-        "png_absolute": crate::paths::shown_path(&png_file),
+        "png_absolute": crate::paths::shown_path(png_file),
         "json_absolute": crate::paths::shown_path(&json_file),
     }))
 }

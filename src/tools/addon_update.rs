@@ -279,7 +279,7 @@ fn report_value(
         )
     });
     json!({
-        "project_dir": shown_path(&project),
+        "project_dir": shown_path(project),
         "previous_version": previous.describe(),
         "version": SERVER_VERSION,
         "installed": installation.is_some_and(addon::Installation::changed),
