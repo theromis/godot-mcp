@@ -144,6 +144,23 @@ fn ci_runs_every_supported_godot_minor_version() {
 }
 
 #[test]
+fn the_readme_calls_the_newest_godot_a_pre_release_only_while_it_is_one() {
+    let build = read(".github/godot-version");
+    let pre_release = !build.trim().ends_with("-stable");
+    let readme = read("README.md");
+    let said = readme
+        .lines()
+        .filter(|line| line.starts_with("Requirements:"))
+        .any(|line| line.contains("pre-release"));
+    assert_eq!(
+        said,
+        pre_release,
+        "CI's main job runs Godot {}: the Requirements line of README.md must say so",
+        build.trim()
+    );
+}
+
+#[test]
 fn one_check_with_a_fixed_name_stands_for_the_whole_matrix() {
     // The branch ruleset requires this check instead of the matrix jobs, whose names carry the
     // Godot patch versions. It must wait for the matrix and run `always()`: a skipped required
