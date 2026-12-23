@@ -1,5 +1,6 @@
-//! A process launched for the user (editor, game) must not stay tied to the MCP server, and an
-//! editor the server started for its own use must not outlive it.
+//! A process launched for the user (editor, game), or by a script that has ended, must not stay
+//! tied to the MCP server, and one the server started for its own use (its private editor, a script
+//! run) must not outlive it.
 
 mod common;
 
@@ -7,6 +8,7 @@ use common::{
     Session, beating_godot, beats, free_port, project_dir, sleeping_godot, tool_text, wait_for_file,
 };
 use serde_json::{Value, json};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -90,15 +92,42 @@ async fn a_private_editor_ends_with_a_killed_server() {
 
     server.kill().await;
 
+    assert_it_ends(&record, "the private editor").await;
+}
+
+/// The time limit of a script run is kept by the server, so without the server nothing would ever
+/// end a script that is stuck in a loop. It prints nothing either, so its closed output does not
+/// end it.
+#[tokio::test]
+async fn a_script_run_ends_with_a_killed_server() {
+    let project = project_dir();
+    std::fs::write(project.path().join("stuck.gd"), "extends SceneTree\n").expect("write script");
+    let (godot, record) = beating_godot(project.path());
+    let mut server = Session::start(free_port(), &godot).await;
+    server
+        .send(&json!({"jsonrpc": "2.0", "id": 900, "method": "tools/call",
+            "params": {"name": "godot_run_script",
+                       "arguments": {"project_path": project.path(), "script": "res://stuck.gd"}}}))
+        .await;
+    wait_for_file(&record).await;
+
+    server.kill().await;
+
+    assert_it_ends(&record, "the script").await;
+}
+
+/// Waits for the stand-in of `beating_godot` to fall silent for longer than it ever pauses, and
+/// panics when it goes on.
+async fn assert_it_ends(record: &Path, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
-    let mut seen = (beats(&record), Instant::now());
+    let mut seen = (beats(record), Instant::now());
     while seen.1.elapsed() < Duration::from_secs(3) {
         assert!(
             Instant::now() < deadline,
-            "the private editor still runs after its server was killed"
+            "{what} still runs after its server was killed"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let count = beats(&record);
+        let count = beats(record);
         if count != seen.0 {
             seen = (count, Instant::now());
         }
@@ -124,12 +153,57 @@ async fn a_launched_editor_outlives_a_killed_server() {
 
     server.kill().await;
 
-    let before = beats(&record);
+    assert_it_goes_on(&record, "the launched editor").await;
+}
+
+/// What a script started and left running when it quit (a local server for the next script, say)
+/// is no part of the run. Here it is in the script's process group, as a shell run by `OS.execute`
+/// leaves it. On Windows `run_script_leaves_alone_what_a_finished_script_started` checks this, with
+/// real Godot.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_finished_script_left_running_goes_on() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = project_dir();
+    std::fs::write(project.path().join("start.gd"), "extends SceneTree\n").expect("write script");
+    let (program, record) = beating_godot(project.path());
+    let godot = project.path().join("starting_godot.sh");
+    std::fs::write(
+        &godot,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in */start.gd*) '{}' > /dev/null 2>&1 & ;; esac\n",
+            program.display()
+        ),
+    )
+    .expect("write starting godot");
+    std::fs::set_permissions(&godot, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut server = Session::start(free_port(), &godot).await;
+    let reply = server
+        .call_tool(
+            "godot_run_script",
+            json!({"project_path": project.path(), "script": "res://start.gd"}),
+            Duration::from_secs(60),
+        )
+        .await;
+    let reply = tool_text(&reply);
+    assert!(reply.contains("\"exit_code\": 0"), "{reply}");
+    wait_for_file(&record).await;
+
+    server.kill().await;
+
+    assert_it_goes_on(&record, "what the script started").await;
+}
+
+/// Waits for a few more signs of life of the stand-in of `beating_godot`, and panics when none
+/// come.
+async fn assert_it_goes_on(record: &Path, what: &str) {
+    let before = beats(record);
     let deadline = Instant::now() + Duration::from_secs(20);
-    while beats(&record) < before + 3 {
+    while beats(record) < before + 3 {
         assert!(
             Instant::now() < deadline,
-            "the launched editor ended with the server"
+            "{what} ended with the run or the server"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
