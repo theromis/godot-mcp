@@ -9,6 +9,7 @@ pub mod feedback;
 pub mod godot;
 pub mod issues;
 pub mod journal;
+mod loop_watch;
 pub mod lsp;
 pub mod paths;
 pub mod progress;
