@@ -83,9 +83,6 @@ const PROGRESS_LINE_CHARS: usize = 500;
 const READER_DRAIN: Duration = Duration::from_secs(2);
 /// The most a pipe holds: 64 KiB, or 1 MiB on a Linux system with pages of 64 KiB.
 const PIPE_CAPACITY: usize = 1024 * 1024;
-/// How long the system's kill command may take before the answer goes out without it.
-#[cfg(windows)]
-const KILL_WAIT: Duration = Duration::from_secs(10);
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
 const PRESETS_TIMEOUT: Duration = Duration::from_secs(30);
 /// What one Godot process that writes binary uids always gets: its start in a large project.
@@ -1918,48 +1915,50 @@ impl CliRunner {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             command.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
         let started = tokio::time::Instant::now();
-        let mut child = command.spawn().map_err(|err| {
+        // The limit is kept below and nowhere else: without the tie, a game that prints nothing or
+        // an export that hangs would outlive a server that is killed.
+        let mut tied = crate::tied_child::TiedChild::spawn(&mut command).map_err(|err| {
             McpError::Process(format!(
                 "failed to spawn Godot at '{}': {err}",
                 self.godot_binary.display()
             ))
         })?;
-        let pid = child.id();
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
         let godot_ended = watch::Sender::new(None);
         let stdout_task = tokio::spawn(read_tail(
-            OutputPipe::new(child.stdout.take(), &godot_ended),
+            OutputPipe::new(tied.child.stdout.take(), &godot_ended),
             cap,
             Arc::clone(&stdout_buf),
         ));
         let stderr_task = tokio::spawn(read_tail(
-            OutputPipe::new(child.stderr.take(), &godot_ended),
+            OutputPipe::new(tied.child.stderr.take(), &godot_ended),
             cap,
             Arc::clone(&stderr_buf),
         ));
-        let (status, timed_out) = match timeout(limit, child.wait()).await {
-            Ok(Ok(status)) => (Some(status), false),
+        let (status, timed_out) = match timeout(limit, tied.child.wait()).await {
+            Ok(Ok(status)) => {
+                // It ended by itself: what an export started and left running, such as the daemon
+                // of a build tool, is meant to go on.
+                tied.release();
+                (Some(status), false)
+            }
             Ok(Err(err)) => {
-                kill_process_tree(pid).await;
+                tied.kill_tree().await;
                 return Err(McpError::Process(format!(
                     "failed to wait for Godot: {err}"
                 )));
             }
             Err(_elapsed) => {
-                kill_process_tree(pid).await;
-                let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                tied.kill_tree().await;
+                let _ = timeout(Duration::from_secs(2), tied.child.wait()).await;
                 (None, true)
             }
         };
@@ -2644,53 +2643,6 @@ fn error_location(line: &str) -> Option<(String, u32)> {
     Some((file.to_string(), line_no))
 }
 
-/// The process group id of a child started with `process_group(0)`, or `None` for an id that
-/// is no child's group: `kill(0)` would signal the server's own process group and `kill(-1)`
-/// every process of the user.
-#[cfg(unix)]
-pub(crate) fn child_group(pid: u32) -> Option<libc::pid_t> {
-    libc::pid_t::try_from(pid).ok().filter(|group| *group > 1)
-}
-
-/// Kills a child started in its own process group, with everything it started. `None` (a child
-/// already reaped) does nothing.
-pub(crate) async fn kill_process_tree(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
-    #[cfg(unix)]
-    {
-        // The child is its own process group (`process_group(0)`), so the whole group is
-        // signalled: a grandchild left alive would keep the stdout pipe open. Windows uses
-        // taskkill /T below.
-        let Some(group) = child_group(pid) else {
-            return;
-        };
-        // SAFETY: `kill` only sends a signal; a group that is already gone makes it fail with
-        // ESRCH, which is harmless here.
-        unsafe {
-            libc::kill(-group, libc::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    {
-        if pid == 0 {
-            return;
-        }
-        // taskkill says what it killed: with the server's own streams that text would land
-        // between the protocol frames.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let killed = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = timeout(KILL_WAIT, killed).await;
-    }
-}
-
 /// Drops the engine's start-up banner ("Godot Engine v4.x ...") from captured output.
 fn strip_banner(text: &str) -> String {
     text.lines()
@@ -2959,51 +2911,27 @@ SCRIPT ERROR: Assertion failed: boom\n\
         );
     }
 
-    /// A timed-out script's process group is killed as a whole, grandchildren included, so none
-    /// keeps the output pipe open.
-    #[cfg(unix)]
+    /// An export may start the daemon of a build tool, which the next export uses again. It is no
+    /// part of the run, which answers as if it had started nothing.
     #[tokio::test]
-    async fn killing_a_process_tree_ends_its_grandchildren() {
-        use std::io::BufRead;
-        use std::os::unix::process::CommandExt;
-        use std::time::{Duration, Instant};
+    async fn what_a_finished_run_left_running_goes_on() {
+        use crate::tied_child::tests::{leaving_a_program_running, reported_ids};
+        use std::time::Duration;
 
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 30 & echo $!; wait"])
-            .stdout(std::process::Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .expect("spawn sh");
-        let mut first = String::new();
-        std::io::BufReader::new(child.stdout.take().expect("stdout"))
-            .read_line(&mut first)
-            .expect("grandchild pid");
-        let grandchild: u32 = first.trim().parse().expect("pid");
-        assert!(crate::util::process_runs(grandchild));
+        let run = super::CliRunner::new("godot".into())
+            .run_capped(
+                leaving_a_program_running(),
+                Duration::from_secs(20),
+                super::SCRIPT_OUTPUT_CAP,
+            )
+            .await
+            .expect("run");
 
-        super::kill_process_tree(Some(child.id())).await;
-        let _ = child.wait();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while crate::util::process_runs(grandchild) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            !crate::util::process_runs(grandchild),
-            "the grandchild survived"
-        );
-    }
-
-    /// Ids that are not a child's own group are never signalled: 0 is the server's own group
-    /// and 1 (as `-1`) every process of the user. Checked on the id mapping, since a call that
-    /// did signal them would end the test run or the whole session.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn only_a_childs_own_group_is_signalled() {
-        assert_eq!(super::child_group(0), None);
-        assert_eq!(super::child_group(1), None);
-        assert_eq!(super::child_group(u32::MAX), None);
-        assert_eq!(super::child_group(4242), Some(4242));
-        super::kill_process_tree(None).await;
+        assert_eq!((run.exit_code, run.timed_out), (Some(3), false), "{run:?}");
+        let [_, program] = run.stdout.lines().find_map(reported_ids).expect("the ids");
+        // Time to end for a program that was killed with the run.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(crate::util::process_runs(program), "it ended with the run");
     }
 
     #[cfg(unix)]

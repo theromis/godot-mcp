@@ -1,6 +1,6 @@
 //! A process launched for the user (editor, game), or by a script that has ended, must not stay
-//! tied to the MCP server, and one the server started for its own use (its private editor, a script
-//! run) must not outlive it.
+//! tied to the MCP server, and one the server started for its own use (its private editor, a run of
+//! a script or a pack, an import, an export) must not outlive it.
 
 mod common;
 
@@ -10,6 +10,8 @@ use common::{
 };
 use serde_json::{Value, json};
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -115,6 +117,83 @@ async fn a_script_run_ends_with_a_killed_server() {
     server.kill().await;
 
     assert_it_ends(&record, "the script").await;
+}
+
+/// The game of a pack runs until the server stops it. Like the script above it prints nothing: a
+/// game that does would end at its next line, once nobody reads it.
+#[tokio::test]
+async fn a_pack_run_ends_with_a_killed_server() {
+    let project = project_dir();
+    std::fs::write(project.path().join("game.pck"), "GDPC").expect("write pack");
+    let (godot, record) = beating_godot(project.path());
+    let mut server = Session::start(free_port(), &godot).await;
+    server
+        .send(&json!({"jsonrpc": "2.0", "id": 900, "method": "tools/call",
+            "params": {"name": "godot_run_pack",
+                       "arguments": {"project_path": project.path(), "pack_path": "game.pck",
+                                     "seconds": 60}}}))
+        .await;
+    wait_for_file(&record).await;
+
+    server.kill().await;
+
+    assert_it_ends(&record, "the pack's game").await;
+}
+
+/// An import that hangs would stay for good, and one that works would go on writing the project
+/// while the next server, which knows nothing of it, starts another.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_import_ends_with_a_killed_server() {
+    assert_an_export_ends_at("--import").await;
+}
+
+/// The same for the export after it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_export_ends_with_a_killed_server() {
+    assert_an_export_ends_at("--export-pack").await;
+}
+
+/// Kills the server while the Godot that `godot_export_project` started with the option `step`
+/// runs, and waits for that Godot to end.
+#[cfg(unix)]
+async fn assert_an_export_ends_at(step: &str) {
+    let project = project_dir();
+    let (program, record) = beating_godot(project.path());
+    let godot = exporting_godot(project.path(), step, &program);
+    let mut server = Session::start(free_port(), &godot).await;
+    server
+        .send(&json!({"jsonrpc": "2.0", "id": 900, "method": "tools/call",
+            "params": {"name": "godot_export_project",
+                       "arguments": {"project_path": project.path(), "preset": "Data",
+                                     "output_path": "game.pck"}}}))
+        .await;
+    wait_for_file(&record).await;
+
+    server.kill().await;
+
+    assert_it_ends(&record, &format!("godot {step}")).await;
+}
+
+/// A stand-in for the Godot executable that knows one export preset, "Data", and becomes `program`
+/// when it is started with the option `step`.
+#[cfg(unix)]
+fn exporting_godot(dir: &Path, step: &str, program: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join("exporting_godot.sh");
+    let presets = r#"{"file_exists":true,"presets":[{"name":"Data","platform":"Linux"}]}"#;
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *' --script '*) echo 'GODOT_MCP_PRESETS={presets}' ;;\n  *' {step} '*) exec '{}' ;;\nesac\n",
+            program.display()
+        ),
+    )
+    .expect("write exporting godot");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
 }
 
 /// Waits for the stand-in of `beating_godot` to fall silent for longer than it ever pauses, and
