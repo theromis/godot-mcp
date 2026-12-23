@@ -53,9 +53,13 @@ impl ToolManager {
         if !no_game || run_id.is_some() {
             return error;
         }
-        match self.games.last_ended() {
-            Some(run) => McpError::RunEnded(run.ended_report(None)),
-            None => error,
+        match (self.games.last_ended(), error) {
+            (Some(run), _) => McpError::RunEnded(run.ended_report(None)),
+            // The caller asked about a game: that there is none comes before the editor.
+            (None, McpError::BridgeUnavailable(detail)) => McpError::NoGame(format!(
+                "No game is running: this server has started none, and no editor can be reached that may have one in Play mode ({detail})"
+            )),
+            (None, error) => error,
         }
     }
 }

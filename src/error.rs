@@ -13,6 +13,11 @@ pub enum McpError {
     #[error("Engine process error: {0}")]
     Process(String),
 
+    /// The call needs a running game and there is none: this server started none and no editor can
+    /// be reached.
+    #[error("{0}")]
+    NoGame(String),
+
     /// A managed game process has ended. The text says how; no editor is involved.
     #[error("{0}")]
     RunEnded(String),

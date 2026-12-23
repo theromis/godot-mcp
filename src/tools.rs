@@ -843,6 +843,11 @@ fn list_paths(paths: &[String]) -> String {
 }
 
 /// What to do about a managed run that has ended. The error names the run.
+const NO_GAME_HINTS: &[&str] = &[
+    "Start the game with godot_run_project, then call again",
+    "For a game in the editor's Play mode, open the project with godot_launch_editor first",
+];
+
 const RUN_ENDED_HINTS: &[&str] = &[
     "Pass that run_id to godot_run_output to read everything the game printed before it ended",
     "Start the game again with godot_run_project",
@@ -881,6 +886,8 @@ fn bridge_error_result(error: &McpError) -> ToolResult {
             ToolResult::error(message.clone(), editor_error_hints(message)),
             error,
         ),
+        McpError::NoGame(message) => ToolResult::error(message.clone(), NO_GAME_HINTS)
+            .with_error_code("NO_GAME", message, None),
         McpError::RunEnded(report) => ToolResult::error(report.clone(), RUN_ENDED_HINTS)
             .with_error_code("RUN_ENDED", report, None),
         McpError::Process(detail) => ToolResult::error(

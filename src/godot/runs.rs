@@ -9,7 +9,7 @@
 
 use crate::bridge_protocol::check_runtime_hello;
 use crate::error::{McpError, Result};
-use crate::godot::debug_ctl::DebugCtl;
+use crate::godot::debug_ctl::{DebugCtl, StopInfo};
 use crate::godot::debug_session::{DebugSession, GameMessage};
 use crate::godot::error_tab::{self, ErrorTab};
 use crate::godot::movie::Movie;
@@ -25,6 +25,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+/// How long a debugger stop lasts before a call that waits for the game is told about it: a stop
+/// that another call lets go at once is not worth an error.
+const STOP_GRACE: Duration = Duration::from_secs(1);
 
 const MARKER: &str = "; godot_mcp: temporary runtime autoload (removed automatically)";
 const MAX_LOGS: usize = 2_000;
@@ -249,6 +253,7 @@ struct OverrideState {
 
 pub struct Run {
     id: String,
+    started: tokio::time::Instant,
     project: PathBuf,
     scene: String,
     /// Arguments placed after `--`, so the game reads them and Godot does not.
@@ -330,6 +335,7 @@ impl GameHub {
         debug.seed(breakpoints);
         let run = Arc::new(Run {
             id: id.clone(),
+            started: tokio::time::Instant::now(),
             project: project.to_path_buf(),
             scene: scene.unwrap_or("").to_string(),
             user_args: user_args.to_vec(),
@@ -870,6 +876,11 @@ impl Run {
         if !self.is_alive() || !self.session.is_connected() {
             return Err(self.gone(method).await);
         }
+        if let Some(stopped) = self.stays_stopped().await {
+            return Err(McpError::Process(format!(
+                "'{method}' was not sent to the game: {stopped}"
+            )));
+        }
         let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         let mut reply = self.session.expect_reply(id);
         let payload = serde_json::to_string(&json!({
@@ -880,6 +891,7 @@ impl Run {
         self.session
             .send("mcp:request", vec![Value::String(payload)], None)?;
         let deadline = tokio::time::Instant::now() + wait;
+        let mut stopped_at_error = None;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
@@ -897,6 +909,24 @@ impl Run {
                 Err(_) => {
                     if self.gone_away() {
                         return Err(self.gone(method).await);
+                    }
+                    // A script error in the call itself stops the game inside it, and whoever
+                    // waits here is the one to let it go. A breakpoint may be resumed by another
+                    // call while this one waits.
+                    let stop = self.debug.stop().filter(|stop| stop.reason == "error");
+                    match (&stop, stopped_at_error) {
+                        (Some(stop), Some((id, since))) if stop.id == id => {
+                            if tokio::time::Instant::now().duration_since(since) >= STOP_GRACE {
+                                return Err(McpError::Process(format!(
+                                    "'{method}' was sent and has no answer: {}",
+                                    self.describe_stop(stop)
+                                )));
+                            }
+                        }
+                        _ => {
+                            stopped_at_error =
+                                stop.map(|stop| (stop.id, tokio::time::Instant::now()));
+                        }
                     }
                     continue;
                 }
@@ -918,11 +948,65 @@ impl Run {
     /// The server only stops waiting at a timeout: it ends neither the call in the game nor the
     /// run, so the game may still be working on the request.
     fn no_answer(&self, method: &str) -> McpError {
-        McpError::Process(format!(
-            "timed out waiting for the game runtime to answer '{method}'. Run {} is still alive (PID {}): this server did not stop it, and did not end the request in the game",
-            self.id,
-            self.pid.load(Ordering::Acquire),
-        ))
+        let waiting = format!("timed out waiting for the game runtime to answer '{method}'");
+        McpError::Process(match self.debug.stop() {
+            Some(stop) => format!("{waiting}: {}", self.describe_stop(&stop)),
+            None => format!(
+                "{waiting}. Run {} is still alive (PID {}): this server did not stop it, and did not end the request in the game",
+                self.id,
+                self.pid.load(Ordering::Acquire),
+            ),
+        })
+    }
+
+    /// Where the debugger holds the game, and what follows from it.
+    fn describe_stop(&self, stop: &StopInfo) -> String {
+        let place = match stop.reason.as_str() {
+            "error" => format!(
+                "at a script error ({})",
+                stop.error.as_deref().unwrap_or("no text")
+            ),
+            "breakpoint" => "at a breakpoint".to_string(),
+            "breakpoint_statement" => "at a breakpoint statement".to_string(),
+            "step" => "after a step".to_string(),
+            _ => "by a pause".to_string(),
+        };
+        format!(
+            "run {} is stopped in the debugger {place}, and it answers nothing until it goes on",
+            self.id
+        )
+    }
+
+    /// Describes the stop when the game is stopped and nothing lets it go within a moment.
+    async fn stays_stopped(&self) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + STOP_GRACE;
+        loop {
+            let stop = self.debug.stop()?;
+            if tokio::time::Instant::now() >= deadline {
+                return Some(self.describe_stop(&stop));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The last lines the game printed, for a message about a game that says nothing else.
+    fn last_output(&self) -> String {
+        let logs = lock(&self.logs);
+        let mut last: Vec<String> = logs
+            .lines
+            .iter()
+            .rev()
+            .map(|line| line.text.trim())
+            .filter(|text| !text.is_empty())
+            .take(3)
+            .map(|text| text.chars().take(200).collect())
+            .collect();
+        last.reverse();
+        if last.is_empty() {
+            "It has printed nothing".to_string()
+        } else {
+            format!("Its last output: {}", last.join(" | "))
+        }
     }
 
     async fn wait_hello(&self, method: &str, wait: Duration) -> Result<Value> {
@@ -935,12 +1019,22 @@ impl Run {
             if !self.is_alive() {
                 return Err(self.gone(method).await);
             }
+            if self.debug.stop().is_some()
+                && let Some(stopped) = self.stays_stopped().await
+            {
+                return Err(McpError::Process(format!(
+                    "'{method}' was not sent to the game: {stopped}"
+                )));
+            }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
-                return Err(McpError::Process(
-                    "the game did not load the MCP runtime. Install addons/godot_mcp in the project and start it with godot_run_project."
-                        .into(),
-                ));
+                return Err(McpError::Process(format!(
+                    "'{method}' was not sent to the game: run {} is alive (PID {}), but {} s after its start its MCP runtime has not reported yet. {}",
+                    self.id,
+                    self.pid.load(Ordering::Acquire),
+                    self.started.elapsed().as_secs(),
+                    self.last_output(),
+                )));
             }
             tokio::time::sleep(Duration::from_millis(50).min(left)).await;
         }

@@ -4085,6 +4085,26 @@ async fn an_unreachable_editor_is_given_as_a_code() {
 }
 
 #[tokio::test]
+async fn a_game_tool_without_any_game_says_that_no_game_runs() {
+    for (tool, arguments) in [
+        ("godot_game_tree", json!({})),
+        (
+            "godot_game_get",
+            json!({"path": ".", "properties": ["name"]}),
+        ),
+    ] {
+        let result = call(tool, arguments).await;
+        let message = text(&result);
+        assert_eq!(result.error_code(), Some("NO_GAME"), "{message}");
+        assert!(message.contains("No game is running"), "{message}");
+        assert!(message.contains("godot_run_project"), "{message}");
+    }
+    // A call that names the editor asks about the editor.
+    let result = call("godot_game_tree", json!({"run_id": "editor"})).await;
+    assert_eq!(result.error_code(), Some("BRIDGE_UNAVAILABLE"));
+}
+
+#[tokio::test]
 async fn a_coded_unknown_command_still_names_the_addon_update() {
     let project = project_dir();
     let addon = project.path().join("addons/godot_mcp");

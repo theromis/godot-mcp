@@ -1843,6 +1843,14 @@ async fn validate_script_without_a_language_server_accepts_the_projects_autoload
 
 /// A headless game whose main scene is one node with `script`, and its run id.
 async fn game_with_script(script: &str) -> (tempfile::TempDir, Arc<ToolManager>, String) {
+    game_started_with(script, json!({})).await
+}
+
+/// The same with more parameters for godot_run_project.
+async fn game_started_with(
+    script: &str,
+    more: Value,
+) -> (tempfile::TempDir, Arc<ToolManager>, String) {
     let project = project();
     std::fs::write(project.path().join("scripts/calls.gd"), script).expect("script");
     std::fs::write(
@@ -1851,15 +1859,85 @@ async fn game_with_script(script: &str) -> (tempfile::TempDir, Arc<ToolManager>,
     )
     .expect("scene");
     let tools = manager(project.path());
-    let started = call(
-        &tools,
-        "godot_run_project",
-        json!({"project_path": project.path(), "mode": "process", "headless": true}),
-    )
-    .await;
+    let mut args = json!({"project_path": project.path(), "mode": "process", "headless": true});
+    for (key, value) in more.as_object().into_iter().flatten() {
+        args[key] = value.clone();
+    }
+    let started = call(&tools, "godot_run_project", args).await;
     assert!(!started.is_error, "{}", text_of(&started));
     let run_id = run_id_of(&started);
     (project, tools, run_id)
+}
+
+/// A game that does not answer is described as it is: stopped in the debugger, or busy, with the
+/// last thing it printed. The runtime is not blamed for either.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_silent_game_is_described_by_what_it_is_doing() {
+    let read = async |tools: &Arc<ToolManager>, run_id: &str| {
+        let asked = std::time::Instant::now();
+        let read = call(
+            tools,
+            "godot_game_get",
+            json!({"run_id": run_id, "path": "."}),
+        )
+        .await;
+        assert!(read.is_error, "{}", text_of(&read));
+        (text_of(&read), asked.elapsed())
+    };
+    let script = "extends Node2D\n\nfunc _ready() -> void:\n\tprint(\"loading level 7\")\n\tOS.delay_msec(14000)\n";
+
+    let (_project, tools, run_id) =
+        game_started_with(script, json!({"breakpoints": ["res://scripts/calls.gd:5"]})).await;
+    let (said, _) = read(&tools, &run_id).await;
+    let _ = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    for part in [
+        "stopped in the debugger",
+        "breakpoint",
+        "godot_debug_control",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("addons/godot_mcp"), "{said}");
+
+    let (_project, tools, run_id) = game_started_with(script, json!({})).await;
+    let (said, _) = read(&tools, &run_id).await;
+    let _ = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    for part in ["alive", "loading level 7", "godot_run_output"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("addons/godot_mcp"), "{said}");
+
+    // The call itself runs into the error the debugger stops at: it can only be let go from here.
+    let (_project, tools, run_id) = game_started_with(
+        "extends Node2D\n\nfunc breaks() -> int:\n\tvar other: Node = null\n\treturn other.get_child_count()\n",
+        json!({"break_on_errors": true}),
+    )
+    .await;
+    let asked = std::time::Instant::now();
+    let raised = call(
+        &tools,
+        "godot_game_call",
+        json!({"run_id": run_id, "path": ".", "method": "breaks", "permit": ["breaks"]}),
+    )
+    .await;
+    let took = asked.elapsed();
+    let (later, waited) = read(&tools, &run_id).await;
+    let _ = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    let said = text_of(&raised);
+    assert!(raised.is_error, "{said}");
+    for part in ["stopped in the debugger", "null", "godot_debug_state"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(
+        took < std::time::Duration::from_secs(12),
+        "{took:?}: {said}"
+    );
+    assert!(later.contains("stopped in the debugger"), "{later}");
+    assert!(
+        waited < std::time::Duration::from_secs(8),
+        "{waited:?}: {later}"
+    );
 }
 
 /// A method that never ran, because Godot refuses the number of arguments, and one that raised a

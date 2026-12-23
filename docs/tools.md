@@ -107,6 +107,7 @@ The text stays as it is; clients that do not read `structuredContent` see no cha
 | --- | --- | --- |
 | `BRIDGE_UNAVAILABLE` | Server | The editor bridge cannot be reached: the editor is closed, the plugin is disabled, or the port differs. |
 | `BRIDGE_ERROR` | Server | The connection to the editor broke or stalled while the command was in flight. |
+| `NO_GAME` | Server | The call needs a running game: this server has started none, and no editor can be reached. |
 | `RUN_ENDED` | Server | The managed game run the call needs has ended. |
 | `UNAUTHORIZED` | Editor | The bridge token is missing or wrong. |
 | `UNKNOWN_COMMAND` | Editor | The editor's addon has no such command: it is older than the server. |

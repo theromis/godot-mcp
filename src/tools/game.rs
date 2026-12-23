@@ -190,7 +190,12 @@ async fn output(tools: &ToolManager, args: &Value) -> ToolResult {
         }
         // Asking what a run printed when none runs and no editor is connected is not a failure
         // of the question (TL-11).
-        Err(_) if matches!(runtime_failure, McpError::BridgeUnavailable(_)) => {
+        Err(_)
+            if matches!(
+                runtime_failure,
+                McpError::BridgeUnavailable(_) | McpError::NoGame(_)
+            ) =>
+        {
             if run_id.is_none() {
                 return ToolResult::text(
                     json!({
@@ -322,12 +327,31 @@ fn runtime_error(error: &McpError) -> ToolResult {
         | McpError::Bridge(_)
         | McpError::ToolExecution(_)
         | McpError::CodedToolExecution { .. }
+        | McpError::NoGame(_)
         | McpError::RunEnded(_) => super::bridge_error_result(error),
         McpError::Process(detail) if detail.contains("runtime protocol") => ToolResult::error(
             error.to_string(),
             &[
                 "Update the project's addon with godot_update_addon (restart_editor: true while the editor has the project open), then start the game again",
                 "Or start the game with godot_run_project mode \"process\": the server then gives it its own runtime",
+            ],
+        ),
+        McpError::Process(detail) if detail.contains("is stopped in the debugger") => {
+            ToolResult::error(
+                error.to_string(),
+                &[
+                    "See where it stopped with godot_debug_state (stack and variables)",
+                    "Let it go on with godot_debug_control (action resume), then call again",
+                    "Or stop the run with godot_stop_project",
+                ],
+            )
+        }
+        McpError::Process(detail) if detail.contains("has not reported yet") => ToolResult::error(
+            error.to_string(),
+            &[
+                "It may still be starting (a heavy scene, a busy machine): call again in a moment",
+                "Read godot_run_output for errors at its start; a game that waits behind a message box on the desktop prints why",
+                "Stop the run with godot_stop_project if it stays silent. The runtime needs Godot 4.5 or newer",
             ],
         ),
         McpError::Process(detail) if detail.contains("is still alive") => ToolResult::error(
