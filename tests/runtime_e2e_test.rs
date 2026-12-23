@@ -7324,7 +7324,22 @@ async fn output_marks_return_what_was_logged_since_with_the_script_errors_told_a
     let _ = IGNORE;
     let (_project, tools, run_id) = start_registry_probe().await;
 
-    let report = game_method(&tools, &run_id, "mark_report").await;
+    // The method raises a script error on purpose, so the call is an error; what the method
+    // returned all the same is in its data.
+    let reply = call(
+        &tools,
+        "godot_game_call",
+        json!({"run_id": run_id, "path": ".", "method": "mark_report", "permit": ["mark_report"]}),
+    )
+    .await;
+    assert_eq!(
+        reply.error_code(),
+        Some("GODOT_ERROR"),
+        "{}",
+        text_of(&reply)
+    );
+    let error = reply.structured_content.as_ref().expect("the error");
+    let report = call_value(&error["error"]["data"]);
     let entries = report["entries"].as_array().expect("entries");
     let seen: Vec<(&str, &str, bool)> = entries
         .iter()
