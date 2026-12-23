@@ -344,3 +344,24 @@ fn the_game_refuses_object_text_and_unfit_numbers_as_the_editor_does() {
         );
     }
 }
+
+/// Every setting a settings file may hold is in the example file and in the documents, so a
+/// setting that exists can be found.
+#[test]
+fn every_setting_is_in_the_example_and_the_documents() {
+    let example = read(".env.example");
+    let documents = read("docs/configuration.md");
+    for key in godot_mcp::config::DOTENV_KEYS {
+        assert!(
+            example.lines().any(|line| {
+                line.trim_start_matches(['#', ' '])
+                    .starts_with(&format!("{key}="))
+            }),
+            "{key} is missing from .env.example"
+        );
+        assert!(
+            documents.contains(&format!("`{key}`")),
+            "{key} is missing from docs/configuration.md"
+        );
+    }
+}

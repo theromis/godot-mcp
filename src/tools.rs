@@ -1451,7 +1451,7 @@ fn build_catalog(feedback_mode: FeedbackMode) -> Vec<(Module, Vec<Tool>)> {
         ).destructive_idempotent(),
         tool(
             "godot_capture_viewport",
-            "PNG screenshot of the editor's 2D or 3D viewport (scene content, no gizmos or grid). Switches the editor's main screen; needs a windowed editor with a scene open.",
+            "PNG screenshot of the editor's 2D or 3D viewport: the scene, without grid and gizmos; the 3D view shows the origin axes. Switches the editor's main screen; needs a windowed editor with a scene open.",
             json!({
                 "view": {
                     "type": "string",
