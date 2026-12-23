@@ -1,6 +1,8 @@
 use crate::error::{McpError, Result};
 use crate::godot::json_text;
+use crate::loop_watch::{FrameReport, IdleWatch, REPORT_FRAMES, ReportFilter};
 use crate::progress::{self, ProgressSink};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -81,9 +83,6 @@ const READER_DRAIN: Duration = Duration::from_secs(2);
 /// How long the system's kill command may take before the answer goes out without it.
 #[cfg(windows)]
 const KILL_WAIT: Duration = Duration::from_secs(10);
-/// After a `SCRIPT ERROR`, this much silence means the main loop is idle and the
-/// process is not going to quit on its own. A script error in `_init` leaves Godot running.
-const SCRIPT_ERROR_IDLE: Duration = Duration::from_millis(1500);
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
 const PRESETS_TIMEOUT: Duration = Duration::from_secs(30);
 /// What one Godot process that writes binary uids always gets: its start in a large project.
@@ -121,7 +120,8 @@ pub struct ScriptErrorLoc {
 pub struct ScriptRun {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
-    /// A `SCRIPT ERROR` was printed and the process then sat idle, so it was stopped
+    /// A `SCRIPT ERROR` was printed and the main loop then had nothing left to do, so the process
+    /// was not going to quit on its own (an error in `_init` leaves Godot running) and was stopped
     /// instead of waiting out the timeout.
     pub stopped_idle: bool,
     pub stdout: String,
@@ -1373,6 +1373,10 @@ impl CliRunner {
     }
 
     /// `godot <options> --path <project> -s <script> [-- args]`, as [`Self::run_script`] describes.
+    ///
+    /// Godot also reports its frames, which tells an idle main loop from one that works silently
+    /// inside a long frame: after a `SCRIPT ERROR` only the idle one is stopped. The reports are
+    /// taken out of the output.
     async fn run_script_with(
         &self,
         options: &[&str],
@@ -1383,7 +1387,8 @@ impl CliRunner {
         logs: Option<[PathBuf; 2]>,
     ) -> Result<ScriptRun> {
         let mut cmd = Command::new(&self.godot_binary);
-        cmd.args(options)
+        cmd.arg(REPORT_FRAMES)
+            .args(options)
             .arg("--path")
             .arg(project_path)
             .arg("-s")
@@ -1422,18 +1427,19 @@ impl CliRunner {
             Arc::clone(&stdout_buf),
             Arc::clone(&stdout_stream),
             stdout_log,
+            Some(ReportFilter::default()),
         ));
         let stderr_task = tokio::spawn(read_stream(
             tied.child.stderr.take(),
             Arc::clone(&stderr_buf),
             Arc::clone(&stderr_stream),
             stderr_log,
+            None,
         ));
         let mut progress = progress::current().map(ScriptProgress::new);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
-        let mut quiet_since: Option<tokio::time::Instant> = None;
-        let mut last_bytes = 0u64;
+        let mut idle_watch = IdleWatch::new(tokio::time::Instant::now());
         let mut timed_out = false;
         let mut stopped_idle = false;
         let mut status = None;
@@ -1459,8 +1465,8 @@ impl CliRunner {
                     break;
                 }
                 Err(_elapsed) => {
-                    let (stdout_bytes, stderr_bytes) =
-                        (stream_bytes(&stdout_stream), stream_bytes(&stderr_stream));
+                    let (stdout_bytes, reports) = stream_news(&stdout_stream);
+                    let stderr_bytes = stream_bytes(&stderr_stream);
                     if let Some(progress) = &mut progress {
                         progress.tick(
                             (stdout_bytes, stdout_buf.as_ref()),
@@ -1468,14 +1474,8 @@ impl CliRunner {
                             timeout_seconds,
                         );
                     }
-                    let bytes = stdout_bytes + stderr_bytes;
-                    if bytes != last_bytes {
-                        last_bytes = bytes;
-                        quiet_since = None;
-                        continue;
-                    }
-                    let since = *quiet_since.get_or_insert_with(tokio::time::Instant::now);
-                    if since.elapsed() < SCRIPT_ERROR_IDLE {
+                    let now = tokio::time::Instant::now();
+                    if !idle_watch.is_idle(now, stdout_bytes + stderr_bytes, &reports) {
                         continue;
                     }
                     let stdout_now = text_of(peek_tail(stdout_buf.as_ref()));
@@ -2216,10 +2216,18 @@ struct StreamRecord {
     bytes: u64,
     log: Option<PathBuf>,
     log_error: Option<String>,
+    /// The frame reports taken out of the stream that nobody has looked at yet.
+    reports: Vec<FrameReport>,
 }
 
 fn stream_bytes(record: &Mutex<StreamRecord>) -> u64 {
     lock_ignoring_poison(record).bytes
+}
+
+/// All the bytes so far, and the frame reports since the last call.
+fn stream_news(record: &Mutex<StreamRecord>) -> (u64, Vec<FrameReport>) {
+    let mut record = lock_ignoring_poison(record);
+    (record.bytes, std::mem::take(&mut record.reports))
 }
 
 fn take_stream(record: &Mutex<StreamRecord>) -> StreamRecord {
@@ -2235,12 +2243,14 @@ fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Reads a script's stream as it is written, keeping the last [`SCRIPT_OUTPUT_CAP`] bytes in
 /// memory. Once the stream outgrows them and `log` names a file, everything it carried goes
-/// there, up to [`SCRIPT_LOG_CAP`]: an ordinary run writes no file.
+/// there, up to [`SCRIPT_LOG_CAP`]: an ordinary run writes no file. With a `filter`, Godot's frame
+/// reports go into the record and count as nothing the script printed.
 async fn read_stream<R>(
     pipe: Option<R>,
     into: Arc<Mutex<Vec<u8>>>,
     record: Arc<Mutex<StreamRecord>>,
     log: Option<PathBuf>,
+    mut filter: Option<ReportFilter>,
 ) where
     R: AsyncRead + Unpin,
 {
@@ -2251,22 +2261,41 @@ async fn read_stream<R>(
     let mut file: Option<tokio::fs::File> = None;
     let mut logged = 0u64;
     let mut logging_failed = log.is_none();
-    loop {
-        let n = match pipe.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+    let mut ended = false;
+    while !ended {
+        let read = match pipe.read(&mut chunk).await {
+            Ok(n) => &chunk[..n],
+            Err(_) => &[],
+        };
+        ended = read.is_empty();
+        let (output, reports) = match &mut filter {
+            None => (Cow::Borrowed(read), Vec::new()),
+            Some(filter) if ended => (Cow::Owned(filter.finish()), Vec::new()),
+            Some(filter) => {
+                let (output, reports) = filter.split(read);
+                (Cow::Owned(output), reports)
+            }
         };
         // The bytes the log has not seen yet: the whole stream the moment it first overflows.
         let first_part = {
             let mut buf = lock_ignoring_poison(&into);
-            buf.extend_from_slice(&chunk[..n]);
+            buf.extend_from_slice(&output);
             let overflow = buf.len().saturating_sub(SCRIPT_OUTPUT_CAP);
             let first_part =
                 (overflow > 0 && file.is_none() && !logging_failed).then(|| buf.clone());
             buf.drain(..overflow);
             first_part
         };
-        lock_ignoring_poison(&record).bytes += n as u64;
+        {
+            // In one step: a report must not seem to stand in a silence that the output it came
+            // with has just ended.
+            let at = tokio::time::Instant::now();
+            let mut record = lock_ignoring_poison(&record);
+            record.bytes += output.len() as u64;
+            record
+                .reports
+                .extend(reports.into_iter().map(|frames| FrameReport { at, frames }));
+        }
         if logging_failed {
             continue;
         }
@@ -2280,7 +2309,7 @@ async fn read_stream<R>(
                 }
                 Err(err) => Err(err),
             },
-            (None, _, Some(open)) => write_log(open, &chunk[..n], &mut logged).await,
+            (None, _, Some(open)) => write_log(open, &output, &mut logged).await,
             _ => Ok(()),
         };
         if let Err(err) = written {

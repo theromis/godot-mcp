@@ -8,6 +8,56 @@ Releases 0.5.1 to 0.15.0 were built once per Godot version, from the branches `g
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-23
+
+Nodes can be moved and duplicated and signals disconnected, every tool answers one JSON object, and many calls that reported success while doing something else are now refused. It also fixes a security problem. Update the addon together with the server (`godot_update_addon`, `restart_editor: true` while the editor has the project open). Tested with Godot 4.5 to 4.8.
+
+### Changed
+
+- **Breaking: every tool answers one JSON object.** Tools that answered a sentence (creating a scene, script or resource, changing a setting, validating a script, the version, launching and closing an editor, starting a run and others) now answer an object with the same fields with and without an editor. The sentence is in `message`, and what was noticed on the way in `notes`. Paths of your computer are written with `/`, without the `\\?\` prefix, and `godot_create_scene` names the scene by its `res://` path.
+- The lines and columns that `godot_code_symbols`, `godot_code_definition`, `godot_code_references` and `godot_code_complete` answer count from 1, as the ones they take do. They are one higher than before.
+- `godot_connect_signal` without `target_path` connects to the node that emits the signal, as its description says. It used the scene root; name the root if you relied on that.
+- `godot_get_run_status` answers `running: true` when anything runs, a managed run too, and says in `editor_play` whether the editor plays a scene. Managed runs and `godot_run_script` leave out the fields that are null. `godot_code_complete` answers compact items, at most 200, and `godot_game_get` leaves out the groups the engine keeps for itself.
+- Calls that succeeded before are refused now, with the reason:
+  - a misspelled key inside an object or a list, and a number outside the limits the schema now declares;
+  - a number Godot would store as another one, and elements of a packed array that do not fit;
+  - a node property that decides how the node is saved (`owner`, `scene_file_path`);
+  - a new file whose name a system reads as another file (a Windows device name, `a.txt:b.tscn`, a path under `.godot/`), and `user://` or `uid://` paths;
+  - a script made for another class of node, and a new script with a `class_name` that is taken or an `extends_class` that does not exist;
+  - an empty node name, another name for a node that an instanced or inherited scene brings, and removing a node of the inherited scene;
+  - a signal connection to a method that cannot take the signal's arguments;
+  - `godot_game_call` with a wrong number of arguments or a method that raises a script error, and `godot_game_get` or a scenario reading a property the node does not have;
+  - a run without a scene to start, opening a file that is no scene or does not load, opening a second editor on an open project, and a negative or zero window size;
+  - deleting a script whose `class_name` other scripts use (`force` deletes it anyway).
+
+### Added
+
+- `godot_reparent_node` moves a node to another parent or to another place among its siblings, keeps its place in the world and rewrites the node paths that lead into or out of the moved branch.
+- `godot_duplicate_node` copies a node with everything the scene saves for it, and `godot_disconnect_signal` removes a signal connection. Each of the three is one undo step.
+- `godot_create_resource` creates resources of your project's `class_name` scripts, without loading or running the script. An engine class that only works when a script fills it in, such as `Texture2D`, is refused with the classes to use instead.
+- The server speaks MCP revision 2025-11-25 as well as the older ones.
+- Starting a run and adding a breakpoint warn about a breakpoint that cannot stop the game (a missing file, a line past the end or without code), and scene and input tools say when the editor has another project open than the server.
+
+### Fixed
+
+- Replacing a node's script without an editor could damage the scene file so that Godot could not load it, while the call reported success.
+- `godot_set_import_params` with an importer Godot does not have replaced the file's import settings with the defaults. They are kept now.
+- Renaming a node keeps the node paths and animation tracks that lead to it, in the same undo step, and lists what it cannot change.
+- A game stopped at a breakpoint or a script error says so instead of claiming that the project has no MCP runtime, answers reads of the tree and of properties, and no longer reports the old stop right after it is told to go on.
+- With no game and no reachable editor, game tools answer `NO_GAME` and name `godot_run_project`.
+- A scene that cannot be opened is refused with what Godot reported, the open tabs stay as they are and no dialog appears; reloading a broken scene no longer closes its tab, or crashes a Godot 4.5 editor.
+- Windows: a script, pack or export that ran out of time no longer writes `taskkill` output into the protocol stream, and no longer claims that output was lost.
+- A request whose tool failed inside the server is answered with an error instead of waiting for the client's timeout.
+- The editors the server starts to import or export a project no longer open a bridge, so a call meant for your editor cannot reach them.
+- A whole number written as a float (`3.0`) is taken for an integer parameter; an edited `@tool` script runs once; a wrong port in the environment, a `.env` file or the project setting is reported and skipped.
+- Exports of a tvOS template that makes only an Xcode project are recognised, and a relative `GODOT_MCP_MOVIE_DIR` that does not exist yet is created on the first recording.
+- Several error messages and recovery steps that pointed the wrong way are corrected, and every tool parameter is described.
+
+### Security
+
+- A script path listed in a project's `.godot/global_script_class_cache.cfg` was not checked: on Windows a crafted project could make the server look at a file outside the project, also on a network share. Releases 0.14.0 to 0.19.0 are affected.
+- A feedback draft, which may become a public issue, could keep secrets: a password or token in a URL, or a value given to a name such as `password=` or `token:`. They are hidden now.
+
 ## [0.19.0] - 2026-12-16
 
 A movie recording into a recordings folder that does not exist yet works, and an export is pointed at an existing folder only for a macOS `.app` preset. Both fixes are in the server; the addon has no change that needs an update.
@@ -526,7 +576,8 @@ part of every release), and note the behaviour changes below.
   property operations, viewport capture), headless CLI fallback for version, script validation
   and launching the editor.
 
-[Unreleased]: https://github.com/zeegzoog/godot-mcp/compare/v0.19.0...master
+[Unreleased]: https://github.com/zeegzoog/godot-mcp/compare/v0.20.0...master
+[0.20.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/zeegzoog/godot-mcp/compare/v0.16.1...v0.17.0

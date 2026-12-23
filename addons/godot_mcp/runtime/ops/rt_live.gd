@@ -242,7 +242,20 @@ static func set_props(rt: Node, params: Dictionary) -> Dictionary:
                 _put_leaf(done, done["current"])
             return stored
         readback[step["name"]] = rt.encode(stored["value"])
-    return R.ok({"path": rt.path_of(node), "properties": readback})
+    var adjusted := {}
+    for step: Dictionary in planned:
+        if not _is_window_place(step):
+            continue
+        # Read once more: a window can be moved for its new size, or resized for its new place.
+        var settled: Variant = (step["container"] as Window).get(str(step["leaf"]))
+        readback[step["name"]] = rt.encode(settled)
+        if not _same(settled, step["value"]):
+            adjusted[step["name"]] = {"requested": rt.encode(step["value"])}
+    var answer := {"path": rt.path_of(node), "properties": readback}
+    if not adjusted.is_empty():
+        answer["adjusted"] = adjusted
+        answer["note"] = "adjusted lists what the window did not take as asked: its own limits (min_size, max_size) or the window system settled on the value in properties, which was kept."
+    return R.ok(answer)
 
 
 ## Converts a value for the leaf `_lookup` found, without writing it. A value that cannot be
@@ -275,13 +288,21 @@ static func _prepare_leaf(name: String, looked: Dictionary, raw: Variant) -> Dic
 
 
 ## Writes a prepared leaf and reads it back. A Dictionary is updated in place.
-## A value that is not the one written is an error, never a successful null.
+## A value that is not the one written is an error, never a successful null. A window that
+## settled on another size or position is no error: set_props reports it.
 static func _write_leaf(step: Dictionary) -> Dictionary:
     var decoded: Variant = step["value"]
     var stored: Variant = _put_leaf(step, decoded)
-    if not _same(stored, decoded):
+    if not _same(stored, decoded) and not _is_window_place(step):
         return R.err(R.BAD_PARAMS, "Property '%s' is %s after writing %s. The write did not take, and nothing was changed." % [step["name"], stored, decoded])
     return {"value": stored}
+
+
+## Whether the leaf is the size or position of a Window. The window's own limits and the window
+## system have the last word on both: macOS rounds a size to whole points and keeps a window below
+## the menu bar, for example. Godot takes what they settle on as the truth, and so does a write.
+static func _is_window_place(step: Dictionary) -> bool:
+    return step["container"] is Window and str(step["leaf"]) in ["size", "position"]
 
 
 ## Stores a value in a prepared leaf and returns what the leaf holds afterwards.

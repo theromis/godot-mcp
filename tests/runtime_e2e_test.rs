@@ -4602,6 +4602,142 @@ async fn game_set_writes_through_an_object_and_refuses_a_missing_leaf() {
     assert!(!stopped.is_error, "{}", text_of(&stopped));
 }
 
+/// A window does not always take the size and position it is given: its own limits and the window
+/// system have a say. What it settled on is kept, and the answer says what was asked for. This one
+/// is embedded in the game, so it needs no display and only its limits apply.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn game_set_keeps_the_size_a_window_settled_on_and_says_it_was_adjusted() {
+    let _ = IGNORE;
+    let (_project, tools, run_id) = game_with_script(
+        "extends Node2D\n\n\nclass Board extends Window:\n\tvar stuck: int = 1:\n\t\tset(_value):\n\t\t\tpass\n\n\nfunc _ready() -> void:\n\tvar panel := Board.new()\n\tpanel.name = \"Panel\"\n\tpanel.min_size = Vector2i(200, 100)\n\tpanel.max_size = Vector2i(400, 300)\n\tadd_child(panel)\n",
+    )
+    .await;
+    let set = async |properties: Value| {
+        call(
+            &tools,
+            "godot_game_set",
+            json!({"run_id": run_id, "path": "Panel", "properties": properties}),
+        )
+        .await
+    };
+
+    let fits = set(json!({"size": [300, 200], "position": [30, 40]})).await;
+    assert!(!fits.is_error, "{}", text_of(&fits));
+    assert_eq!(
+        json_of(&fits)["properties"],
+        json!({"size": [300, 200], "position": [30, 40]}),
+        "{}",
+        text_of(&fits)
+    );
+    assert!(
+        json_of(&fits).get("adjusted").is_none(),
+        "{}",
+        text_of(&fits)
+    );
+
+    let small = set(json!({"size": [50, 150], "position": [60, 70]})).await;
+    assert!(!small.is_error, "{}", text_of(&small));
+    let small_answer = json_of(&small);
+    assert_eq!(
+        small_answer["properties"],
+        json!({"size": [200, 150], "position": [60, 70]}),
+        "{small_answer}"
+    );
+    assert_eq!(
+        small_answer["adjusted"],
+        json!({"size": {"requested": [50, 150]}}),
+        "{small_answer}"
+    );
+    assert!(
+        small_answer["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("min_size")),
+        "{small_answer}"
+    );
+    let read = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "Panel", "properties": ["size", "position"]}),
+    )
+    .await;
+    assert_eq!(
+        json_of(&read)["properties"],
+        small_answer["properties"],
+        "{}",
+        text_of(&read)
+    );
+
+    // Any other value the window does not keep is still an error that puts the size back, and so
+    // is a value that is no size.
+    let stuck = set(json!({"size": [300, 200], "stuck": 7})).await;
+    assert!(stuck.is_error, "{}", text_of(&stuck));
+    assert!(
+        text_of(&stuck).contains("nothing was changed"),
+        "{}",
+        text_of(&stuck)
+    );
+    let shape = set(json!({"size": "wide"})).await;
+    assert!(shape.is_error, "{}", text_of(&shape));
+    let still = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "Panel", "properties": ["size"]}),
+    )
+    .await;
+    assert_eq!(
+        json_of(&still)["properties"]["size"],
+        json!([200, 150]),
+        "a refused call left the window changed: {}",
+        text_of(&still)
+    );
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+}
+
+/// The game's own window: the system rounds its size to whole points on a high-density screen and
+/// keeps its title bar below the menu bar. Which of that happens depends on the machine, so the
+/// test holds the answer against what the game reads afterwards.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn windowed_game_set_reports_the_place_the_system_gave_the_window() {
+    let _ = IGNORE;
+    if !windowed_game_can_open() {
+        eprintln!("skipped: the game's own window needs a display server");
+        return;
+    }
+    let (_project, tools, run_id) =
+        game_started_with("extends Node2D\n", json!({"headless": false})).await;
+    let wanted = json!({"size": [501, 333], "position": [100, 2]});
+    let placed = call(
+        &tools,
+        "godot_game_set",
+        json!({"run_id": run_id, "path": "/root", "properties": wanted}),
+    )
+    .await;
+    assert!(!placed.is_error, "{}", text_of(&placed));
+    let answer = json_of(&placed);
+    let read = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "/root", "properties": ["size", "position"]}),
+    )
+    .await;
+    for name in ["size", "position"] {
+        let kept = &json_of(&read)["properties"][name];
+        if &answer["properties"][name] == kept {
+            let requested = answer["adjusted"][name].get("requested");
+            let expected = (kept != &wanted[name]).then_some(&wanted[name]);
+            assert_eq!(requested, expected, "{answer}");
+        } else {
+            // A window manager that moves the window later, on its own time (X11).
+            assert_eq!(answer["properties"][name], wanted[name], "{answer}");
+        }
+    }
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+}
+
 /// A Godot literal string is parsed for a typed property, as the editor tool does. A value of
 /// the wrong type is refused with the property's type, and no script error reaches the game log.
 #[tokio::test]
@@ -5869,6 +6005,76 @@ async fn run_script_returns_an_exit_code_and_kills_a_script_that_never_quits() {
         hung_text.contains("killed the process tree") && hung_text.contains("\"timed_out\": true"),
         "{hung_text}"
     );
+}
+
+/// godot_run_script with real Godot: after a SCRIPT ERROR, a main loop that turns over with nothing
+/// left to do ends the run early, whatever its speed. One that works inside a long frame prints
+/// nothing for as long, and is left to finish.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn run_script_tells_an_idle_main_loop_from_one_in_a_long_frame() {
+    let _ = IGNORE;
+    let project = project_dir_with_scripts();
+    let scripts = project.path().join("scripts");
+    // The error ends _initialize before its quit().
+    std::fs::write(
+        scripts.join("idle.gd"),
+        "extends SceneTree\n\nfunc _initialize() -> void:\n\tprint(\"STARTED\")\n\tvar pond: Node = null\n\tpond.queue_free()\n\tquit()\n",
+    )
+    .unwrap();
+    // The error ends one test of the suite; the rest runs in the same frame.
+    std::fs::write(
+        scripts.join("suite.gd"),
+        "extends SceneTree\n\nfunc _initialize() -> void:\n\t_test_pond()\n\tvar until: int = Time.get_ticks_msec() + 6000\n\twhile Time.get_ticks_msec() < until:\n\t\tpass\n\tprint(\"SUMMARY 1 of 2 passed\")\n\tquit()\n\n\nfunc _test_pond() -> void:\n\tvar pond: Node = null\n\tpond.queue_free()\n",
+    )
+    .unwrap();
+    let tools = manager(project.path());
+    let run = |script: &'static str, fixed_fps: Option<u32>| {
+        let tools = Arc::clone(&tools);
+        let mut arguments = json!({
+            "script": script,
+            "project_path": project.path(),
+            "timeout_seconds": 90
+        });
+        if let Some(fps) = fixed_fps {
+            arguments["fixed_fps"] = json!(fps);
+        }
+        async move {
+            let started = std::time::Instant::now();
+            let answer = text_of(&call(&tools, "godot_run_script", arguments).await);
+            (answer, started.elapsed())
+        }
+    };
+    let (idle, idle_fast, suite) = tokio::join!(
+        run("res://scripts/idle.gd", None),
+        run("res://scripts/idle.gd", Some(60)),
+        run("res://scripts/suite.gd", None),
+    );
+    for (answer, elapsed) in [&idle, &idle_fast] {
+        assert!(
+            answer.contains("\"stopped_idle\": true") && answer.contains("scripts/idle.gd:6"),
+            "{answer}"
+        );
+        assert!(answer.contains("STARTED"), "{answer}");
+        assert!(
+            *elapsed < std::time::Duration::from_secs(60),
+            "an idle main loop waited for the timeout: {elapsed:?}"
+        );
+    }
+    let (answer, _) = &suite;
+    assert!(
+        answer.contains("SUMMARY 1 of 2 passed")
+            && answer.contains("\"stopped_idle\": false")
+            && answer.contains("\"exit_code\": 0"),
+        "{answer}"
+    );
+    // The loop is recognized by the frames Godot reports, which are not the script's output.
+    for (answer, _) in [&idle, &idle_fast, &suite] {
+        assert!(
+            !answer.contains("Project FPS") && !answer.contains("V-Sync"),
+            "{answer}"
+        );
+    }
 }
 
 #[tokio::test]
