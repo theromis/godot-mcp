@@ -26,7 +26,7 @@ pub fn catalog() -> Vec<Tool> {
         ).read_only(),
         tool(
             "godot_game_set",
-            "Sets properties on a live node; nothing is saved. Values convert to the property's type: numbers, arrays for vectors and colors, Godot literal strings (\"Vector3(1, 2, 3)\"), and a res:// resource path or null for an Object property. Every value is checked and read back; an error (wrong type, missing property or key, read-only property, rejecting setter) names it and changes nothing. '/' writes a Dictionary key or Object property, never through a Node, and never creates a missing key; a name containing '/' (metadata/note) is used whole; ':' steps through a Resource (material_override:shader_parameter/x). Refuses script and private segments.",
+            "Sets properties on a live node; nothing is saved. Values convert to the property's type: numbers, arrays for vectors and colors, Godot literal strings (\"Vector3(1, 2, 3)\"), and a res:// resource path or null for an Object property. Every value is checked and read back; an error (wrong type, missing property or key, read-only property, rejecting setter) names it and changes nothing. A Window's size or position that its limits or the window system adjust is kept and listed in adjusted. '/' writes a Dictionary key or Object property, never through a Node, and never creates a missing key; a name containing '/' (metadata/note) is used whole; ':' steps through a Resource (material_override:shader_parameter/x). Refuses script and private segments.",
             json!({"run_id": s(""), "path": s("Default: the current scene's root."), "properties": {"type": "object", "description": "Property names and their new values."}}),
             &["properties"],
         ).destructive_idempotent(),

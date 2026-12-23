@@ -4602,6 +4602,142 @@ async fn game_set_writes_through_an_object_and_refuses_a_missing_leaf() {
     assert!(!stopped.is_error, "{}", text_of(&stopped));
 }
 
+/// A window does not always take the size and position it is given: its own limits and the window
+/// system have a say. What it settled on is kept, and the answer says what was asked for. This one
+/// is embedded in the game, so it needs no display and only its limits apply.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn game_set_keeps_the_size_a_window_settled_on_and_says_it_was_adjusted() {
+    let _ = IGNORE;
+    let (_project, tools, run_id) = game_with_script(
+        "extends Node2D\n\n\nclass Board extends Window:\n\tvar stuck: int = 1:\n\t\tset(_value):\n\t\t\tpass\n\n\nfunc _ready() -> void:\n\tvar panel := Board.new()\n\tpanel.name = \"Panel\"\n\tpanel.min_size = Vector2i(200, 100)\n\tpanel.max_size = Vector2i(400, 300)\n\tadd_child(panel)\n",
+    )
+    .await;
+    let set = async |properties: Value| {
+        call(
+            &tools,
+            "godot_game_set",
+            json!({"run_id": run_id, "path": "Panel", "properties": properties}),
+        )
+        .await
+    };
+
+    let fits = set(json!({"size": [300, 200], "position": [30, 40]})).await;
+    assert!(!fits.is_error, "{}", text_of(&fits));
+    assert_eq!(
+        json_of(&fits)["properties"],
+        json!({"size": [300, 200], "position": [30, 40]}),
+        "{}",
+        text_of(&fits)
+    );
+    assert!(
+        json_of(&fits).get("adjusted").is_none(),
+        "{}",
+        text_of(&fits)
+    );
+
+    let small = set(json!({"size": [50, 150], "position": [60, 70]})).await;
+    assert!(!small.is_error, "{}", text_of(&small));
+    let small_answer = json_of(&small);
+    assert_eq!(
+        small_answer["properties"],
+        json!({"size": [200, 150], "position": [60, 70]}),
+        "{small_answer}"
+    );
+    assert_eq!(
+        small_answer["adjusted"],
+        json!({"size": {"requested": [50, 150]}}),
+        "{small_answer}"
+    );
+    assert!(
+        small_answer["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("min_size")),
+        "{small_answer}"
+    );
+    let read = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "Panel", "properties": ["size", "position"]}),
+    )
+    .await;
+    assert_eq!(
+        json_of(&read)["properties"],
+        small_answer["properties"],
+        "{}",
+        text_of(&read)
+    );
+
+    // Any other value the window does not keep is still an error that puts the size back, and so
+    // is a value that is no size.
+    let stuck = set(json!({"size": [300, 200], "stuck": 7})).await;
+    assert!(stuck.is_error, "{}", text_of(&stuck));
+    assert!(
+        text_of(&stuck).contains("nothing was changed"),
+        "{}",
+        text_of(&stuck)
+    );
+    let shape = set(json!({"size": "wide"})).await;
+    assert!(shape.is_error, "{}", text_of(&shape));
+    let still = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "Panel", "properties": ["size"]}),
+    )
+    .await;
+    assert_eq!(
+        json_of(&still)["properties"]["size"],
+        json!([200, 150]),
+        "a refused call left the window changed: {}",
+        text_of(&still)
+    );
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+}
+
+/// The game's own window: the system rounds its size to whole points on a high-density screen and
+/// keeps its title bar below the menu bar. Which of that happens depends on the machine, so the
+/// test holds the answer against what the game reads afterwards.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn windowed_game_set_reports_the_place_the_system_gave_the_window() {
+    let _ = IGNORE;
+    if !windowed_game_can_open() {
+        eprintln!("skipped: the game's own window needs a display server");
+        return;
+    }
+    let (_project, tools, run_id) =
+        game_started_with("extends Node2D\n", json!({"headless": false})).await;
+    let wanted = json!({"size": [501, 333], "position": [100, 2]});
+    let placed = call(
+        &tools,
+        "godot_game_set",
+        json!({"run_id": run_id, "path": "/root", "properties": wanted}),
+    )
+    .await;
+    assert!(!placed.is_error, "{}", text_of(&placed));
+    let answer = json_of(&placed);
+    let read = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "/root", "properties": ["size", "position"]}),
+    )
+    .await;
+    for name in ["size", "position"] {
+        let kept = &json_of(&read)["properties"][name];
+        if &answer["properties"][name] == kept {
+            let requested = answer["adjusted"][name].get("requested");
+            let expected = (kept != &wanted[name]).then_some(&wanted[name]);
+            assert_eq!(requested, expected, "{answer}");
+        } else {
+            // A window manager that moves the window later, on its own time (X11).
+            assert_eq!(answer["properties"][name], wanted[name], "{answer}");
+        }
+    }
+    let stopped = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!stopped.is_error, "{}", text_of(&stopped));
+}
+
 /// A Godot literal string is parsed for a typed property, as the editor tool does. A value of
 /// the wrong type is refused with the property's type, and no script error reaches the game log.
 #[tokio::test]
