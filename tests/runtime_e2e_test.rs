@@ -5940,6 +5940,56 @@ async fn run_script_reports_a_script_that_godot_could_not_load() {
     );
 }
 
+/// godot_run_script with real Godot: what a script started and left running when it quit (a local
+/// server for the next script, say) is no part of the run and goes on after it.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn run_script_leaves_alone_what_a_finished_script_started() {
+    let _ = IGNORE;
+    let project = project_dir_with_scripts();
+    std::fs::write(
+        project.path().join("scripts/start.gd"),
+        "extends SceneTree\n\nfunc _initialize() -> void:\n\tvar command: PackedStringArray = OS.get_cmdline_user_args()\n\tprint(\"STARTED \", OS.create_process(command[0], command.slice(1)) > 0)\n\tquit()\n",
+    )
+    .unwrap();
+    let (program, record) = common::beating_godot(project.path());
+    let program = program.to_string_lossy();
+    let command = if cfg!(windows) {
+        json!(["cmd.exe", "/c", program])
+    } else {
+        // Its output is its own: a program that keeps the script's open is waited for.
+        json!([
+            "/bin/sh",
+            "-c",
+            format!("exec '{program}' > /dev/null 2>&1")
+        ])
+    };
+    let answer = call(
+        &manager(project.path()),
+        "godot_run_script",
+        json!({
+            "script": "res://scripts/start.gd",
+            "project_path": project.path(),
+            "user_args": command,
+            "timeout_seconds": 60
+        }),
+    )
+    .await;
+    let answer_text = text_of(&answer);
+    assert!(answer_text.contains("STARTED true"), "{answer_text}");
+
+    common::wait_for_file(&record).await;
+    let before = common::beats(&record);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while common::beats(&record) < before + 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "what the script started ended with the run"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
 async fn run_script_writes_back_the_uids_and_shader_parameters_a_headless_save_drops() {

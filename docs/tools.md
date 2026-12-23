@@ -142,6 +142,15 @@ The server runs every tool call as its own task, so calls a client sends togethe
 
 Different projects never wait for each other. A client that sends calls one at a time, for example one that runs only read-only tools in parallel, gets the runs one after the other: send the parts from separate agents, or from one client that sends them together.
 
+## When the server ends
+
+These Godot processes end with the server, however it ends, also when a client kills it in the middle of a call:
+
+- The headless Godot of `godot_run_script`, `godot_review_assets` and `godot_world_map`. Only the server keeps its time limit, so a script stuck in a loop would otherwise run for good.
+- The private headless editor behind the `godot_code_*` tools.
+
+An editor opened with `godot_launch_editor` stays open. A program that a script started with `OS.create_process` and left running when it quit goes on too.
+
 ## Exporting
 
 The export tools run the Godot binary named by `GODOT_PATH`, headless; it must be an editor build. Presets live in `export_presets.cfg`, which Godot reads and writes (its `ConfigFile`), so a preset made here is the same as one made in Project > Export.

@@ -1396,23 +1396,21 @@ impl CliRunner {
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
 
-        let mut child = cmd.spawn().map_err(|err| {
+        // The time limit is kept below and nowhere else: without the tie, a script that never ends
+        // would outlive a server that is killed.
+        let mut tied = crate::tied_child::TiedChild::spawn(&mut cmd).map_err(|err| {
             McpError::Process(format!(
                 "failed to spawn Godot at '{}': {err}",
                 self.godot_binary.display()
             ))
         })?;
-        let pid = child.id();
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
         let stdout_stream: Arc<Mutex<StreamRecord>> = Arc::default();
@@ -1420,13 +1418,13 @@ impl CliRunner {
         let [stdout_log, stderr_log] =
             logs.map_or([None, None], |[out, err]| [Some(out), Some(err)]);
         let stdout_task = tokio::spawn(read_stream(
-            child.stdout.take(),
+            tied.child.stdout.take(),
             Arc::clone(&stdout_buf),
             Arc::clone(&stdout_stream),
             stdout_log,
         ));
         let stderr_task = tokio::spawn(read_stream(
-            child.stderr.take(),
+            tied.child.stderr.take(),
             Arc::clone(&stderr_buf),
             Arc::clone(&stderr_stream),
             stderr_log,
@@ -1443,21 +1441,19 @@ impl CliRunner {
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                kill_process_tree(pid).await;
-                let _ = child.start_kill();
-                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                tied.kill_tree().await;
+                let _ = timeout(Duration::from_secs(2), tied.child.wait()).await;
                 timed_out = true;
                 break;
             }
             let slice = Duration::from_millis(50).min(deadline - now);
-            match timeout(slice, child.wait()).await {
+            match timeout(slice, tied.child.wait()).await {
                 Ok(Ok(code)) => {
                     status = Some(code);
                     break;
                 }
                 Ok(Err(err)) => {
-                    kill_process_tree(pid).await;
-                    let _ = child.start_kill();
+                    tied.kill_tree().await;
                     wait_error = Some(err);
                     timed_out = true;
                     break;
@@ -1489,9 +1485,8 @@ impl CliRunner {
                     {
                         continue;
                     }
-                    kill_process_tree(pid).await;
-                    let _ = child.start_kill();
-                    let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                    tied.kill_tree().await;
+                    let _ = timeout(Duration::from_secs(2), tied.child.wait()).await;
                     stopped_idle = true;
                     break;
                 }
@@ -1505,6 +1500,10 @@ impl CliRunner {
             timed_out || stopped_idle,
         )
         .await;
+        if status.is_some() {
+            // It ended by itself: what the script started and left running is meant to go on.
+            tied.release();
+        }
         if let Some(err) = wait_error {
             return Err(McpError::Process(format!(
                 "failed to wait for Godot: {err}"
@@ -2527,7 +2526,7 @@ pub(crate) fn child_group(pid: u32) -> Option<libc::pid_t> {
 
 /// Kills a child started in its own process group, with everything it started. `None` (a child
 /// already reaped) does nothing.
-async fn kill_process_tree(pid: Option<u32>) {
+pub(crate) async fn kill_process_tree(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };

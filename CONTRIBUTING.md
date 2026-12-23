@@ -75,7 +75,7 @@ The project does not integrate any other third-party product, service, program o
    | Editor command behaviour | `tests/editor_e2e_test.rs` |
    | Addon kept out of exported games | `tests/addon_export_test.rs` |
    | Export presets and headless exports with a real Godot | `tests/export_e2e_test.rs` |
-   | Launched processes staying independent of the server, its private editor ending with it | `tests/detach_test.rs` |
+   | Launched processes staying independent of the server, its private editor and script runs ending with it | `tests/detach_test.rs` |
    | Running game, input, screenshots, breakpoints, GDScript diagnostics | `tests/runtime_e2e_test.rs` |
    | A played input scenario (`godot_game_scenario`) with a real Godot | `tests/scenario_e2e_test.rs` |
    | Version string and the supported Godot versions | `tests/version_sync_test.rs` |
