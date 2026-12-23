@@ -34,6 +34,8 @@ const SECRET_NAMES: &[&str] = &[
 ];
 /// Types that stand between the name and the value of a declared string.
 const STRING_TYPES: &[&str] = &["String", "StringName", "Variant", "string", "str"];
+/// What ends the first part of a URL after `://`.
+const URL_MARKS: [char; 5] = [':', '/', '@', '?', '#'];
 /// What a parser names after `token:`; such a word is no secret.
 const GRAMMAR_WORDS: &[&str] = &[
     "end",
@@ -295,27 +297,44 @@ fn redact_url_passwords(text: &str) -> String {
     while let Some(found) = rest.find("://") {
         let (before, after) = rest.split_at(found + 3);
         out.push_str(before);
-        rest = after;
         let end = after
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
             .unwrap_or(after.len());
         let address = &after[..end];
-        let Some(at) = address.rfind('@') else {
+        // What stands before the first `@` alone is a token.
+        let mut host = 0;
+        if let Some(mark) = address.find(URL_MARKS)
+            && address[mark..].starts_with('@')
+        {
+            let user = &address[..mark];
+            out.push_str(if matches!(user, "" | "git") {
+                user
+            } else {
+                REDACTED
+            });
+            out.push('@');
+            host = mark + 1;
+        }
+        // After a colon everything up to the last `@` is a password, whatever it holds. Only behind
+        // a user name can the colon belong to the port of the host.
+        let address = &address[host..];
+        rest = &after[host..];
+        let Some(colon) = address
+            .find(URL_MARKS)
+            .filter(|mark| address[*mark..].starts_with(':'))
+        else {
             continue;
         };
-        let is_name = |text: &str| !text.is_empty() && !text.contains(['/', '?', '#']);
-        // After a colon everything up to the last `@` goes: what looks like a port may start a
-        // password.
-        match address[..at].split_once(':') {
-            Some((user, password)) if is_name(user) && !password.is_empty() => {
-                out.push_str(user);
-                out.push(':');
-            }
-            None if is_name(&address[..at]) && &address[..at] != "git" => {}
-            _ => continue,
+        let password = &address[colon + 1..];
+        let behind_port = password.trim_start_matches(|c: char| c.is_ascii_digit());
+        let is_port = host > 0
+            && behind_port.len() < password.len()
+            && (behind_port.is_empty() || behind_port.starts_with(['/', '?', '#']));
+        if let Some(at) = password.rfind('@').filter(|at| *at > 0 && !is_port) {
+            out.push_str(&address[..=colon]);
+            out.push_str(REDACTED);
+            rest = &rest[colon + 1 + at..];
         }
-        out.push_str(REDACTED);
-        rest = &after[at..];
     }
     out.push_str(rest);
     out
@@ -855,7 +874,7 @@ mod tests {
             ),
             (
                 "https://a@corp.com:hunter2@example.org/x",
-                "https://a@corp.com:{redacted}@example.org/x",
+                "https://{redacted}@corp.com:{redacted}@example.org/x",
             ),
             (
                 "https://me:12#ab@example.org",
@@ -866,6 +885,26 @@ mod tests {
                 "https://me:{redacted}@example.org",
             ),
             ("Invalid token: abcdef", "Invalid token: {redacted}"),
+            (
+                "redis://:hunter2@example.org:6379",
+                "redis://:{redacted}@example.org:6379",
+            ),
+            (
+                "https://k9k9@example.org/repo.git@v1",
+                "https://{redacted}@example.org/repo.git@v1",
+            ),
+            (
+                "https://k9k9@example.org:8443/pkg@1.0",
+                "https://{redacted}@example.org:8443/pkg@1.0",
+            ),
+            (
+                "https://a@corp.com:hun/ter@example.org",
+                "https://{redacted}@corp.com:{redacted}@example.org",
+            ),
+            (
+                "https://me:h@n/ter@example.org",
+                "https://me:{redacted}@example.org",
+            ),
             (
                 "https://k9k9@example.org/x",
                 "https://{redacted}@example.org/x",
