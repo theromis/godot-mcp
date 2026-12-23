@@ -1862,6 +1862,62 @@ async fn language_server_answers_the_same_script_again() {
     }
 }
 
+/// Every position a code tool answers counts from 1, as the positions it takes do: a range can be
+/// passed on to another tool, or compared with the editor's line numbers, as it is.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn code_tools_answer_positions_counted_from_one() {
+    let project = project();
+    std::fs::write(
+        project.path().join("scripts/lines.gd"),
+        "extends Node\n\n\nfunc first() -> void:\n\tsecond()\n\n\nfunc second() -> void:\n\tpass\n",
+    )
+    .expect("script");
+    let tools = manager(project.path());
+    let ask = |tool: &'static str, at: Option<(u32, u32)>| {
+        let tools = &tools;
+        let mut args =
+            json!({"project_path": project.path(), "script_path": "res://scripts/lines.gd"});
+        if let Some((line, character)) = at {
+            args["line"] = json!(line);
+            args["character"] = json!(character);
+        }
+        async move {
+            let answer = call(tools, tool, args).await;
+            assert!(!answer.is_error, "{tool}: {}", text_of(&answer));
+            json_of(&answer)
+        }
+    };
+    // `second` is declared on line 8 and called on line 5, after one tab.
+    let symbols = ask("godot_code_symbols", None).await;
+    let children = symbols["symbols"][0]["children"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{symbols}"));
+    let second = children
+        .iter()
+        .find(|symbol| symbol["name"].as_str() == Some("second"))
+        .unwrap_or_else(|| panic!("{symbols}"));
+    assert_eq!(second["range"]["start"]["line"], 8, "{second}");
+    assert_eq!(second["selectionRange"]["start"]["line"], 8, "{second}");
+
+    let definition = ask("godot_code_definition", Some((5, 3))).await;
+    let found = &definition["result"][0]["range"]["start"];
+    assert_eq!(found["line"], 8, "{definition}");
+
+    let references = ask("godot_code_references", Some((8, 7))).await;
+    let mut places: Vec<(u64, u64)> = references["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{references}"))
+        .iter()
+        .filter_map(|place| {
+            let start = &place["range"]["start"];
+            Some((start["line"].as_u64()?, start["character"].as_u64()?))
+        })
+        .collect();
+    places.sort_unstable();
+    assert_eq!(places, [(5, 2), (8, 6)], "{references}");
+}
+
 /// The diagnostics of `script` in `project` that are errors (LSP severity 1).
 async fn script_errors(tools: &Arc<ToolManager>, project: &Path, script: &str) -> Vec<String> {
     let result = call(

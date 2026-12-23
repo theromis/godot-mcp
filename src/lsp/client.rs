@@ -170,7 +170,7 @@ impl LspHub {
             )
             .await;
         close_quiet(&client, file).await;
-        Ok(json!({"symbols": result?}))
+        Ok(json!({"symbols": count_from_one(result?)}))
     }
 
     pub async fn complete(
@@ -253,7 +253,7 @@ impl LspHub {
         }
         let result = client.request(method, extra, Duration::from_secs(15)).await;
         close_quiet(&client, file).await;
-        Ok(json!({"result": result?}))
+        Ok(json!({"result": count_from_one(result?)}))
     }
 
     async fn open_quiet(&self, client: &ClientInner, file: &Path) -> Result<()> {
@@ -474,7 +474,7 @@ async fn publish_diagnostics(client: &ClientInner, project: &Path, file: &Path) 
             json!({"textDocument": {"uri": uri}}),
         )
         .await;
-    Ok(json!({"uri": uri, "diagnostics": shift_diagnostics(&diagnostics)}))
+    Ok(json!({"uri": uri, "diagnostics": count_from_one(json!(diagnostics))}))
 }
 
 async fn connect_or_start(
@@ -738,29 +738,25 @@ fn uri_key(uri: &str) -> String {
     text
 }
 
-fn shift_diagnostics(items: &[Value]) -> Vec<Value> {
-    items
-        .iter()
-        .map(|item| {
-            let mut copy = item.clone();
-            if let Some(range) = copy.get_mut("range") {
-                bump(range.get_mut("start"));
-                bump(range.get_mut("end"));
-            }
-            copy
-        })
-        .collect()
+/// The value with every position in it counted from 1, as the tools take positions: an object
+/// with a `line` and a `character` is one, wherever it stands (a range, a nested symbol, an edit).
+fn count_from_one(mut value: Value) -> Value {
+    shift_positions(&mut value);
+    value
 }
 
-fn bump(position: Option<&mut Value>) {
-    let Some(position) = position else {
-        return;
-    };
-    if let Some(line) = position.get("line").and_then(Value::as_u64) {
-        position["line"] = json!(line + 1);
-    }
-    if let Some(character) = position.get("character").and_then(Value::as_u64) {
-        position["character"] = json!(character + 1);
+fn shift_positions(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(shift_positions),
+        Value::Object(map) => {
+            let position = |key: &str| map.get(key).and_then(Value::as_u64);
+            if let (Some(line), Some(character)) = (position("line"), position("character")) {
+                map.insert("line".into(), json!(line + 1));
+                map.insert("character".into(), json!(character + 1));
+            }
+            map.values_mut().for_each(shift_positions);
+        }
+        _ => {}
     }
 }
 

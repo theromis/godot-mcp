@@ -26,19 +26,19 @@ pub fn catalog() -> Vec<Tool> {
         ).read_only(),
         tool(
             "godot_code_symbols",
-            "Document symbols of a GDScript file, from Godot's language server.",
+            "Document symbols of a GDScript file with their 1-based ranges, from Godot's language server.",
             json!({"script_path": s(""), "project_path": s("")}),
             &["script_path"],
         ).read_only(),
         tool(
             "godot_code_definition",
-            "Go to definition at a 1-based position, from Godot's language server.",
+            "Go to definition at a 1-based position, from Godot's language server. The ranges it answers are 1-based too.",
             json!({"script_path": s(""), "line": position("Line, counted from 1."), "character": position("Column, counted from 1."), "project_path": s("")}),
             &["script_path", "line", "character"],
         ).read_only(),
         tool(
             "godot_code_references",
-            "Find references at a 1-based position, from Godot's language server.",
+            "Find references at a 1-based position, from Godot's language server. The ranges it answers are 1-based too.",
             json!({"script_path": s(""), "line": position("Line, counted from 1."), "character": position("Column, counted from 1."), "project_path": s("")}),
             &["script_path", "line", "character"],
         ).read_only(),

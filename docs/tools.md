@@ -81,10 +81,10 @@ A path is a `res://` path or one inside the project; `user://` and `uid://` are 
 | `godot_debug_control` | Process run | Pauses, resumes or steps (into, over, out) and waits for the next stop. |
 | `godot_debug_state` | Process run | Stack frames and variables of a stopped run. |
 | `godot_code_diagnostics` | Godot binary | Errors and warnings from Godot's language server, including analyzer warnings that `godot_validate_script` only sees while a language server is already running. Uses an editor already listening on `GODOT_MCP_LSP_PORT` (default 6005) with this project open, else a private headless editor of the project, started again when another script of the project changed so that new `class_name`s are known; scripts under `res://addons/` get analyzer warnings only with `debug/gdscript/warnings/exclude_addons=false` (`warnings_hidden` says so). Never reports a clean file when the server does not answer. |
-| `godot_code_complete` | Godot binary | Code completion at a line and column. |
-| `godot_code_symbols` | Godot binary | Symbols of a GDScript file. |
-| `godot_code_definition` | Godot binary | Go to definition at a position. |
-| `godot_code_references` | Godot binary | Find references at a position. |
+| `godot_code_complete` | Godot binary | Code completion at a line and column. Every line and column the `godot_code_*` tools take or answer counts from 1, as in the editor. |
+| `godot_code_symbols` | Godot binary | Symbols of a GDScript file, with their ranges. |
+| `godot_code_definition` | Godot binary | Go to definition at a position; answers the file and range of the declaration. |
+| `godot_code_references` | Godot binary | Find references at a position; answers the file and range of each. |
 | `godot_note_feedback` | — | The AI records something missing, broken or misleading in godot-mcp itself. Kept in memory only. |
 | `godot_draft_feedback` | — | Turns the notes into one report for the maintainers and shows it to you. Sends nothing. |
 | `godot_submit_feedback` | — | Publishes a draft as a GitHub issue, only after you said yes. Not available in `draft` mode. |
