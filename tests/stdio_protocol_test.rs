@@ -550,6 +550,35 @@ fn the_environment_wins_over_the_user_settings_file_which_wins_over_the_project(
     );
 }
 
+/// A file in an opened project, or a leftover variable, must not keep the server from starting.
+#[test]
+fn a_port_that_is_none_is_named_with_its_source_and_ignored() {
+    for wrong in ["99999", "0", "abc", "-1"] {
+        let setting = format!("GODOT_DEBUG_PORT={wrong}\n");
+        let port = free_port();
+        let project = format!("GODOT_DEBUG_PORT={port}\n");
+
+        let (_, stderr) = run_once_with_settings("", &setting, &[]);
+        assert!(
+            stderr.contains(&format!("GODOT_DEBUG_PORT={wrong:?} in .env")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("1 to 65535"), "{stderr}");
+        assert!(stderr.contains("port 9333"), "{stderr}");
+
+        // The next source still counts.
+        let (_, stderr) = run_once_with_settings(&setting, &project, &[]);
+        assert!(stderr.contains(&format!("port {port} ")), "{stderr}");
+
+        let (_, stderr) = run_once_with_settings("", "", &[("GODOT_DEBUG_PORT", wrong)]);
+        assert!(
+            stderr.contains(&format!("GODOT_DEBUG_PORT={wrong:?} in the environment")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("port 9333"), "{stderr}");
+    }
+}
+
 #[test]
 fn an_unknown_feedback_mode_falls_back_with_a_warning_on_stderr_only() {
     use std::io::Write;

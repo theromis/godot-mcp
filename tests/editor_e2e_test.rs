@@ -6633,7 +6633,7 @@ async fn the_addon_classifies_script_references_like_the_server() {
     assert_ne!(line("CASES="), "0", "{text}");
 }
 
-/// With no port configured on either side, a server started in the project reaches the
+/// With no port configured on either side (values that are no ports count as none), a server started in the project reaches the
 /// editor on the port derived from the project path.
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
@@ -6647,7 +6647,8 @@ async fn an_editor_without_a_port_setting_is_found_on_the_derived_port() {
     std::fs::write(
         project.join("project.godot"),
         "config_version=5\n\n[application]\n\nconfig/name=\"Derived Port\"\nconfig/features=PackedStringArray(\"4.5\")\n\n\
-         [editor_plugins]\n\nenabled=PackedStringArray(\"res://addons/godot_mcp/plugin.cfg\")\n",
+         [editor_plugins]\n\nenabled=PackedStringArray(\"res://addons/godot_mcp/plugin.cfg\")\n\n\
+         [godot_mcp]\n\nbridge_port=0\n",
     )
     .expect("project.godot");
     copy_dir(
@@ -6687,7 +6688,7 @@ async fn an_editor_without_a_port_setting_is_found_on_the_derived_port() {
     let _child = Command::new(&console)
         .args(["--headless", "--editor", "--path"])
         .arg(project)
-        .env_remove("GODOT_DEBUG_PORT")
+        .env("GODOT_DEBUG_PORT", "99999")
         .stdout(Stdio::from(log_file.try_clone().expect("clone log")))
         .stderr(Stdio::from(log_file))
         .kill_on_drop(true)
@@ -6703,6 +6704,12 @@ async fn an_editor_without_a_port_setting_is_found_on_the_derived_port() {
         )),
         "{text}"
     );
+    for ignored in [
+        "bridge_port: '0' is not a port",
+        "GODOT_DEBUG_PORT: '99999' is not a port",
+    ] {
+        assert!(text.contains(ignored), "{ignored}: {text}");
+    }
     // The editor is killed, so it cannot remove its token files itself. The legacy one is
     // only ours when this editor said it took the legacy port.
     let mut ports = vec![port];

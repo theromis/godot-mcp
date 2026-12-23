@@ -127,9 +127,17 @@ fn parse_path(raw: &str) -> Result<PathBuf, Infallible> {
     Ok(PathBuf::from(raw))
 }
 
-/// A `--debug-port` or `GODOT_DEBUG_PORT` value; an empty one means "not set".
-#[derive(Debug, Clone, Copy)]
-pub struct PortSetting(Option<u16>);
+/// A `--debug-port` or `GODOT_DEBUG_PORT` value. Where it came from decides what a wrong one
+/// does, and the parser cannot see that, so it is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortSetting {
+    /// An empty value.
+    Unset,
+    Port(u16),
+    Wrong(String),
+}
+
+const PORT_RANGE: &str = "a port is a number from 1 to 65535";
 
 /// Where the bridge port came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,15 +166,13 @@ pub fn describe_bridge_port(port: u16, origin: PortOrigin) -> String {
     }
 }
 
-/// Like `u16`, except that an empty value means "not set".
-fn parse_port(raw: &str) -> Result<PortSetting, String> {
+fn parse_port(raw: &str) -> Result<PortSetting, Infallible> {
     let raw = raw.trim();
-    if raw.is_empty() {
-        return Ok(PortSetting(None));
-    }
-    raw.parse::<u16>()
-        .map(|port| PortSetting(Some(port)))
-        .map_err(|err| format!("{err}"))
+    Ok(match raw.parse::<u16>() {
+        _ if raw.is_empty() => PortSetting::Unset,
+        Ok(port) if port > 0 => PortSetting::Port(port),
+        _ => PortSetting::Wrong(raw.to_string()),
+    })
 }
 
 /// The variables a settings file may set: the settings the server reads, and nothing else.
@@ -271,6 +277,15 @@ fn load_dotenv_file(path: &Path, allowed: &[&str]) -> Vec<String> {
     let (apply, ignored) =
         select_dotenv_entries(entries, allowed, |key| std::env::var_os(key).is_some());
     for (key, value) in apply {
+        if key == "GODOT_DEBUG_PORT"
+            && let Ok(PortSetting::Wrong(wrong)) = parse_port(&value)
+        {
+            warn!(
+                "Ignoring GODOT_DEBUG_PORT={wrong:?} in {}: {PORT_RANGE}",
+                path.display()
+            );
+            continue;
+        }
         // SAFETY: this runs once at start-up, before the server starts any task or thread that
         // reads the environment.
         unsafe { std::env::set_var(key, value) };
@@ -331,15 +346,42 @@ impl Config {
         load_dotenv();
         let matches = Self::command().get_matches();
         let mut config = Self::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+        config.port_setting = match config.checked_port(matches.value_source("debug_port")) {
+            Ok(port) => port.map(PortSetting::Port),
+            Err(error) => error.exit(),
+        };
         let cwd = std::env::current_dir().ok();
         config.resolve_bridge_port(cwd.as_deref(), matches.value_source("debug_port"));
         config
     }
 
+    /// The port that was set. A wrong one on the command line is an error for the person who
+    /// typed it. A wrong one in the environment is reported and ignored: a setting must not keep
+    /// the server from starting.
+    fn checked_port(&self, source: Option<ValueSource>) -> Result<Option<u16>, clap::Error> {
+        match &self.port_setting {
+            Some(PortSetting::Port(port)) => Ok(Some(*port)),
+            Some(PortSetting::Wrong(wrong)) if source == Some(ValueSource::CommandLine) => {
+                Err(Self::command().error(
+                    clap::error::ErrorKind::ValueValidation,
+                    format!("invalid value {wrong:?} for '--debug-port': {PORT_RANGE}"),
+                ))
+            }
+            Some(PortSetting::Wrong(wrong)) => {
+                warn!("Ignoring GODOT_DEBUG_PORT={wrong:?} in the environment: {PORT_RANGE}");
+                Ok(None)
+            }
+            Some(PortSetting::Unset) | None => Ok(None),
+        }
+    }
+
     /// Picks the bridge port: an explicit setting, else the one derived from the project found
     /// from `cwd` (the addon derives the same one), else the legacy default.
     pub fn resolve_bridge_port(&mut self, cwd: Option<&Path>, source: Option<ValueSource>) {
-        let explicit = self.port_setting.and_then(|setting| setting.0);
+        let explicit = match self.port_setting {
+            Some(PortSetting::Port(port)) => Some(port),
+            _ => None,
+        };
         let (port, origin) = match explicit {
             Some(port) if source == Some(ValueSource::CommandLine) => {
                 (port, describe_bridge_port(port, PortOrigin::CommandLine))
@@ -794,5 +836,23 @@ mod tests {
     fn the_unused_mcp_url_setting_is_gone() {
         assert!(Config::try_parse_from(["godot-mcp", "--mcp-url", "http://localhost:1"]).is_err());
         assert!(Config::try_parse_from(["godot-mcp", "--debug-port", "9333"]).is_ok());
+    }
+
+    #[test]
+    fn a_port_on_the_command_line_must_be_one() {
+        for wrong in ["0", "65536", "abc"] {
+            let matches = Config::command()
+                .try_get_matches_from(["godot-mcp", "--debug-port", wrong])
+                .expect("read as text first");
+            let config = Config::from_arg_matches(&matches).expect("config");
+            let error = config
+                .checked_port(matches.value_source("debug_port"))
+                .expect_err(wrong)
+                .to_string();
+            assert!(
+                error.contains("--debug-port") && error.contains("1 to 65535"),
+                "{error}"
+            );
+        }
     }
 }

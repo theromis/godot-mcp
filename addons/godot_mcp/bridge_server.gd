@@ -212,17 +212,25 @@ func _collect_scripts(dir: String, prefix: String, paths: PackedStringArray) -> 
 func read_configuration() -> void:
     verbose = bool(ProjectSettings.get_setting("godot_mcp/verbose", false))
     if ProjectSettings.has_setting("godot_mcp/bridge_port"):
-        port = int(ProjectSettings.get_setting("godot_mcp/bridge_port"))
-        port_origin = "the project setting godot_mcp/bridge_port"
-        return
+        var setting: Variant = ProjectSettings.get_setting("godot_mcp/bridge_port")
+        if _use_port(str(int(setting)) if setting is float else str(setting), "the project setting godot_mcp/bridge_port"):
+            return
     var env_port: String = OS.get_environment("GODOT_DEBUG_PORT").strip_edges()
-    if env_port.is_valid_int():
-        port = int(env_port)
-        port_origin = "the environment variable GODOT_DEBUG_PORT"
+    if not env_port.is_empty() and _use_port(env_port, "the environment variable GODOT_DEBUG_PORT"):
         return
     var project: String = BridgePort.project_path()
     port = BridgePort.port_for(project)
     port_origin = "derived from the project path %s" % project
+
+## Takes the port that origin names, or reports that it is none; the next source counts then, as
+## in the server.
+func _use_port(value: String, origin: String) -> bool:
+    if not value.is_valid_int() or int(value) < 1 or int(value) > 65535:
+        push_warning("[Godot MCP] Ignoring %s: '%s' is not a port (a number from 1 to 65535)." % [origin, value])
+        return false
+    port = int(value)
+    port_origin = origin
+    return true
 
 ## Shows an error in the editor itself, not only in the Output panel, where a person may not look.
 func _toast_error(message: String) -> void:
