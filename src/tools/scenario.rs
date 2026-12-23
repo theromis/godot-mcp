@@ -82,7 +82,7 @@ impl Drop for ReleaseInput {
 pub fn definition() -> Tool {
     tool(
         "godot_game_scenario",
-        "Plays one input scenario in a managed process run; returns steps, snapshots, warnings, errors. Each step applies Input Map actions and pointers, then advances frames physics ticks (3600 per call). phase tap (default) is down for the step then released (needs frames >= 1); press stays down until a release (flushed before the ticks: _input sees it at once, _process next frame); release lets go at step start. Several touch indexes can be down together. pause sets SceneTree.paused for the ticks. bodies reads CharacterBody2D/3D (position, velocity, is_on_floor/wall/ceiling, collisions); nodes reads public properties; a missing node or other class is an error. The game is held during the call and left held: resume with godot_game_physics. deterministic is true only for a game started held (godot_run_project held true); threads, loading and the physics solver never are. screenshot adds one capture (headless: warning, no image). All synthetic input is released at the end, on failure and on cancel (released). output holds only this call's lines. 60 s per call.",
+        "Plays one input scenario in a managed process run; returns steps, snapshots, warnings, errors. Each step applies Input Map actions and pointers, then advances frames physics ticks (3600 per call). phase tap (default) is down for the step then released (needs frames >= 1); press stays down until a release (flushed before the ticks: _input sees it at once, _process next frame); release lets go at step start. Several touch indexes can be down together. pause sets SceneTree.paused for the ticks. bodies reads CharacterBody2D/3D (position, velocity, is_on_floor/wall/ceiling, collisions); nodes reads public properties; a missing node, property or other class is an error. The game is held during the call and left held: resume with godot_game_physics. deterministic is true only for a game started held (godot_run_project held true); threads, loading and the physics solver never are. screenshot adds one capture (headless: warning, no image). All synthetic input is released at the end, on failure and on cancel (released). output holds only this call's lines. 60 s per call.",
         json!({
             "run_id": {"type": "string", "description": "Managed run id. Default: the newest process run, fixed for the call."},
             "steps": {
@@ -544,7 +544,19 @@ async fn read_snapshot(
     let mut nodes = Vec::new();
     for node in &spec.nodes {
         match tools.runtime_call(run_id, "game.get", node.clone()).await {
-            Ok(value) => nodes.push(value),
+            Ok(value) => {
+                // A name the node does not have would leave the check without the value it is for.
+                if let Some(missing) = value.get("property_errors").and_then(Value::as_object) {
+                    let path = value
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    errors.extend(missing.values().map(|problem| {
+                        json!({"path": path, "message": problem.as_str().unwrap_or_default()})
+                    }));
+                }
+                nodes.push(value);
+            }
             Err(error) => errors.push(json!(error.to_string())),
         }
     }

@@ -1841,6 +1841,129 @@ async fn validate_script_without_a_language_server_accepts_the_projects_autoload
     assert!(!shown.contains("were not compiled"), "{shown}");
 }
 
+/// A headless game whose main scene is one node with `script`, and its run id.
+async fn game_with_script(script: &str) -> (tempfile::TempDir, Arc<ToolManager>, String) {
+    let project = project();
+    std::fs::write(project.path().join("scripts/calls.gd"), script).expect("script");
+    std::fs::write(
+        project.path().join("scenes/main.tscn"),
+        "[gd_scene format=3]\n\n[ext_resource type=\"Script\" path=\"res://scripts/calls.gd\" id=\"1\"]\n\n[node name=\"Main\" type=\"Node2D\"]\nscript = ExtResource(\"1\")\n",
+    )
+    .expect("scene");
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({"project_path": project.path(), "mode": "process", "headless": true}),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+    (project, tools, run_id)
+}
+
+/// A method that never ran, because Godot refuses the number of arguments, and one that raised a
+/// script error both leave null behind. Neither may look like a method that returned null.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_game_call_that_did_not_run_or_raised_is_an_error() {
+    let (_project, tools, run_id) = game_with_script(
+        "extends Node2D\n\nvar calls: int = 0\n\nfunc add(a: int, b: int, c: int = 0) -> int:\n\tcalls += 1\n\treturn a + b + c\n\nfunc nothing() -> void:\n\tpass\n\nfunc breaks() -> int:\n\tcalls += 10\n\tvar other: Node = null\n\treturn other.get_child_count()\n\nfunc breaks_below() -> int:\n\tbreaks()\n\treturn 7\n\nfunc complains() -> int:\n\tpush_error(\"low fuel\")\n\treturn 5\n",
+    )
+    .await;
+    let ask = |method: &'static str, args: Value| {
+        let (tools, run_id) = (&tools, &run_id);
+        async move {
+            call(
+                tools,
+                "godot_game_call",
+                json!({"run_id": run_id, "path": ".", "method": method, "permit": [method], "args": args}),
+            )
+            .await
+        }
+    };
+    for (method, args, expected) in [
+        ("add", json!([1]), "takes 2 to 3 arguments"),
+        ("add", json!([1, 2, 3, 4]), "takes 2 to 3 arguments"),
+        ("nothing", json!([1]), "takes no arguments"),
+        ("get_child", json!([]), "takes 1 to 2 arguments"),
+    ] {
+        let refused = ask(method, args).await;
+        let said = text_of(&refused);
+        assert!(refused.is_error && said.contains(expected), "{said}");
+    }
+    let calls = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": ".", "properties": ["calls"]}),
+    )
+    .await;
+    assert_eq!(json_of(&calls)["properties"]["calls"], 0, "nothing ran");
+
+    for method in ["breaks", "breaks_below"] {
+        let raised = ask(method, json!([])).await;
+        let said = text_of(&raised);
+        assert!(raised.is_error, "{said}");
+        for part in ["script error", "calls.gd:15", "may have changed"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+    // What a method logs itself is its message, not a failure of the call.
+    let complained = ask("complains", json!([])).await;
+    assert!(!complained.is_error, "{}", text_of(&complained));
+    let body = json_of(&complained);
+    assert_eq!(body["value"], 5, "{body}");
+    assert!(body["errors"].to_string().contains("low fuel"), "{body}");
+    let null = ask("nothing", json!([])).await;
+    assert!(!null.is_error, "{}", text_of(&null));
+    assert!(json_of(&null)["value"].is_null() && json_of(&null).get("errors").is_none());
+    let added = ask("add", json!([1, 2])).await;
+    assert_eq!(json_of(&added)["value"], 3, "{}", text_of(&added));
+    // An engine method that takes any number of arguments.
+    let any = ask("has_method", json!(["add"])).await;
+    assert_eq!(json_of(&any)["value"], true, "{}", text_of(&any));
+    let _ = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+}
+
+/// null means a property that holds null; a name the node does not have is an error.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn an_unknown_property_is_an_error_and_not_null() {
+    let (_project, tools, run_id) = game_with_script(
+        "extends Node2D\n\nvar empty: Variant = null\nvar _own: Variant = null\nvar mark: Resource = Gradient.new()\n\nfunc _get(property: StringName) -> Variant:\n\treturn 3 if property == &\"made_up\" else null\n",
+    )
+    .await;
+    let read = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": ".",
+               "properties": ["empty", "_own", "material", "made_up", "nope", "mark:nope"]}),
+    )
+    .await;
+    let _ = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!read.is_error, "{}", text_of(&read));
+    let body = json_of(&read);
+    let (values, errors) = (&body["properties"], &body["property_errors"]);
+    for name in ["empty", "_own", "material"] {
+        assert!(
+            values.get(name).is_some_and(Value::is_null),
+            "{name}: {body}"
+        );
+    }
+    assert_eq!(values["made_up"], 3, "{body}");
+    for name in ["nope", "mark:nope"] {
+        assert!(values.get(name).is_none(), "{name}: {body}");
+        assert!(
+            errors[name]
+                .as_str()
+                .unwrap_or_default()
+                .contains("does not exist"),
+            "{name}: {body}"
+        );
+    }
+    assert_eq!(errors.as_object().map(|map| map.len()), Some(2), "{body}");
+}
+
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
 async fn language_server_answers_the_same_script_again() {
@@ -4875,9 +4998,9 @@ async fn body_state(tools: &Arc<ToolManager>, run_id: &str) -> Value {
     json_of(&read)["properties"].clone()
 }
 
-/// An empty Object property, which godot_game_get reads as a typed null.
+/// An empty Object property, which godot_game_get reads as null.
 fn no_object(value: &Value) -> bool {
-    value.is_null() || value == "<Object#null>"
+    value.is_null()
 }
 
 /// A res:// path written to an Object property of a live node loads that resource in the game

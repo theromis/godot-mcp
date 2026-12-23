@@ -11,6 +11,7 @@ extends RefCounted
 const R := preload("rt_result.gd")
 const Hold := preload("rt_hold.gd")
 const Inputs := preload("rt_input.gd")
+const Output := preload("rt_output.gd")
 const DENY: Array[String] = [
     "quit",
     "set_script",
@@ -161,7 +162,13 @@ static func get_node(rt: Node, params: Dictionary) -> Dictionary:
             if located.has("error"):
                 return located["error"]
             var target: Object = located["target"]
-            props[name] = rt.encode(target.get(str(located["leaf"])))
+            var leaf: String = located["leaf"]
+            var read: Variant = target.get(leaf)
+            # get() answers null for a name the object does not have, which must not pass for a value.
+            if read == null and not Inputs._has_public_property(target, leaf):
+                errors[name] = "Property '%s' does not exist on %s." % [leaf, target.get_class()]
+                continue
+            props[name] = rt.encode(read)
     else:
         for info: Dictionary in node.get_property_list():
             if int(info.get("usage", 0)) & PROPERTY_USAGE_SCRIPT_VARIABLE == 0 and int(info.get("usage", 0)) & PROPERTY_USAGE_EDITOR == 0:
@@ -493,6 +500,10 @@ static func call_method(rt: Node, params: Dictionary) -> Dictionary:
     var arg_types: Array = []
     for arg_info: Dictionary in method_info.get("args", []):
         arg_types.append(int(arg_info.get("type", TYPE_NIL)))
+    # Godot does not run a method given another number of arguments, and callv answers null then.
+    var miscounted := _miscounted(method_info, (raw as Array).size())
+    if not miscounted.is_empty():
+        return R.err(R.BAD_PARAMS, "Method '%s' %s, so it was not called." % [method, miscounted])
     var converted := convert_args(raw, arg_types, method)
     if R.is_err(converted):
         return converted
@@ -502,12 +513,55 @@ static func call_method(rt: Node, params: Dictionary) -> Dictionary:
     # The path is taken before the call: a method that reloads or changes the scene takes the
     # node out of the tree, and it has no path afterwards.
     var path: String = rt.path_of(node)
+    var mark := Output.mark()
     var value: Variant = node.callv(method, args)
     var answer: Dictionary = {"path": path, "method": method, "value": rt.encode(value)}
+    var logged := _logged_problems(mark)
+    if not logged["entries"].is_empty():
+        answer["errors"] = logged["entries"]
+    if not str(logged["raised"]).is_empty():
+        # A script error ends the function that raised it, and null is all it leaves behind.
+        return R.err(R.GODOT_ERROR, "Method '%s' raised a script error: %s. The game may have changed before the error." % [method, logged["raised"]], answer)
     if not is_instance_valid(node) or not node.is_inside_tree():
         answer["left_tree"] = true
         answer["note"] = "The node left the scene tree during the call (for example the scene was reloaded or changed); path is where it was before the call. Wait for the new scene with godot_game_wait scene_generation before reading it."
     return R.ok(answer)
+
+
+## "" when a method described as get_method_list() does takes `count` arguments, else what it takes.
+static func _miscounted(info: Dictionary, count: int) -> String:
+    if info.is_empty():
+        return ""
+    var most: int = (info.get("args", []) as Array).size()
+    var least: int = most - (info.get("default_args", []) as Array).size()
+    var variadic: bool = int(info.get("flags", 0)) & METHOD_FLAG_VARARG != 0
+    if count >= least and (count <= most or variadic):
+        return ""
+    var takes: String = "%d to %d arguments" % [least, most]
+    if variadic:
+        takes = "at least %d" % least
+    elif most == 0:
+        takes = "no arguments"
+    elif least == most:
+        takes = "1 argument" if most == 1 else "%d arguments" % most
+    return "takes %s and args holds %d" % [takes, count]
+
+
+## The warnings and errors logged since `mark`, at most 64, and the first script error among them
+## with its place: {"entries": Array, "raised": String}.
+static func _logged_problems(mark: int) -> Dictionary:
+    var entries: Array = []
+    var raised := ""
+    for line: Dictionary in Output.lines_since(mark):
+        if line["level"] == "info":
+            continue
+        if entries.size() < 64:
+            entries.append({"level": line["level"], "text": line["text"], "stack": line["stack"]})
+        if raised.is_empty() and line["level"] == "error" and bool(line["script"]):
+            raised = str(line["text"]).trim_suffix(".")
+            if not (line["stack"] as Array).is_empty():
+                raised += " at %s" % line["stack"][0]
+    return {"entries": entries, "raised": raised}
 
 
 ## Whether an engine method, described as get_method_list() does, names another method, a property

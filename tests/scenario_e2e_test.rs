@@ -422,6 +422,45 @@ async fn a_default_scenario_stays_on_its_original_run() {
     );
 }
 
+/// A misspelled property would otherwise read as null in every snapshot, and the check passes.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn a_scenario_that_reads_an_unknown_property_is_not_ok() {
+    let project = probe_project();
+    let tools = manager(project.path());
+    let started = call(
+        &tools,
+        "godot_run_project",
+        json!({"project_path": project.path(), "mode": "process", "held": true, "headless": true}),
+    )
+    .await;
+    assert!(!started.is_error, "{}", text_of(&started));
+    let run_id = run_id_of(&started);
+    let play = |properties: Value| {
+        let (tools, run_id) = (&tools, &run_id);
+        async move {
+            call(
+                tools,
+                "godot_game_scenario",
+                json!({"run_id": run_id, "steps": [{"frames": 1}],
+                       "nodes": [{"path": "Player", "properties": properties}]}),
+            )
+            .await
+        }
+    };
+    let misspelled = play(json!(["jump_count", "jump_cuont"])).await;
+    let right = play(json!(["jump_count"])).await;
+    let _ = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    let body = json_of(&misspelled);
+    assert_eq!(body["ok"], false, "{body}");
+    let errors = body["errors"].to_string();
+    assert!(
+        errors.contains("jump_cuont") && errors.contains("Player"),
+        "{body}"
+    );
+    assert_eq!(json_of(&right)["ok"], true, "{}", text_of(&right));
+}
+
 #[tokio::test]
 #[ignore = "needs GODOT_PATH pointing at a Godot 4.8 executable"]
 async fn zero_tick_scenarios_preserve_initial_runtime_status() {

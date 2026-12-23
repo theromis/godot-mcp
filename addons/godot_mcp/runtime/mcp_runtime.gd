@@ -388,6 +388,9 @@ func encode(value: Variant) -> Variant:
                 mapped[str(key)] = encode(value[key])
             return mapped
         TYPE_OBJECT:
+            # An empty Object property, or an object that was freed: null, as a wait reads it.
+            if not is_instance_valid(value):
+                return null
             if value is Node:
                 return path_of(value)
             return str(value)
