@@ -91,7 +91,7 @@ impl ToolManager {
         let note = format!(
             "The editor has {} open, not this server's project {}: scene and input tools act there",
             open.display(),
-            own.display().to_string().replace('\\', "/")
+            crate::paths::shown_path(&own)
         );
         let Some(ToolContent::Text { text }) = result
             .content

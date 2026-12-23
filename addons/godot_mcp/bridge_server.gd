@@ -2477,7 +2477,6 @@ func _send_result(peer: WebSocketPeer, cmd_id: String, result: Dictionary) -> vo
 func delete_files(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void:
     _send_result(peer, cmd_id, _file_ops().call("delete", self, params))
 
-## Moves and deletions of project files; see editor/file_ops.gd.
 ## True when a new file may be made at res_path; otherwise false, after an error reply was sent.
 func _new_file_allowed(peer: WebSocketPeer, cmd_id: String, res_path: String) -> bool:
     var problem: String = _file_ops().call("new_file_problem", res_path)
@@ -2485,6 +2484,7 @@ func _new_file_allowed(peer: WebSocketPeer, cmd_id: String, res_path: String) ->
         send_error(peer, cmd_id, problem)
     return problem.is_empty()
 
+## Moves and deletions of project files; see editor/file_ops.gd.
 func _file_ops() -> RefCounted:
     if _file_ops_instance == null:
         _file_ops_instance = (load(FILE_OPS_PATH) as GDScript).new() as RefCounted

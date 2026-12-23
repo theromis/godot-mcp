@@ -402,8 +402,7 @@ fn output_tail(run: &crate::cli_runner::ScriptRun) -> String {
     output[start..].to_string()
 }
 
-/// Checks the arguments and turns them into the request the map script reads: the scenes as
-/// sorted, distinct res:// paths of existing scene files of the project, and checked numbers.
+/// What to change in a request that `map_request` refused with `problem`.
 fn request_hint(problem: &str) -> &'static str {
     if problem.contains(" matches ") {
         "Change glob (file names such as zone_*.tscn, default *.tscn), pass recursive: true for scenes in subfolders, or name the files in scenes"
@@ -416,6 +415,8 @@ fn request_hint(problem: &str) -> &'static str {
     }
 }
 
+/// Checks the arguments and turns them into the request the map script reads: the scenes as
+/// sorted, distinct res:// paths of existing scene files of the project, and checked numbers.
 pub(crate) fn map_request(project: &Path, args: &Value) -> Result<Value, String> {
     let mut scenes: Vec<String> = Vec::new();
     if let Some(dir) = args.get("dir") {

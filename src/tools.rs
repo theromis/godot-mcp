@@ -61,9 +61,8 @@ pub struct ToolManager {
     editors: editor::LaunchedEditors,
     /// Orders the headless Godot processes that work in the same project.
     gates: project_gate::ProjectGates,
-    /// The addon the editor of one bridge connection loaded, by the connection's number: read
-    /// once per connection, when a call first fails.
-    /// What the editor behind a bridge connection said about itself, with the connection's number.
+    /// What the editor behind a bridge connection said about itself, with the connection's number:
+    /// asked once per connection.
     connected_editor: StdMutex<Option<(u64, addon_update::ConnectedEditor)>>,
     /// The folder outside the project that Movie Maker recordings may go to, set by the person.
     movie_dir: Option<PathBuf>,
@@ -696,8 +695,6 @@ impl ToolManager {
     }
 }
 
-/// A result's text without the `Error: ` prefix and the recovery suggestions, to quote it
-/// inside another message.
 /// The answer about a script that was written; `valid` is `None` when no engine could check it.
 fn script_answer(
     script_path: &str,
@@ -714,6 +711,8 @@ fn script_answer(
     }))
 }
 
+/// A result's text without the `Error: ` prefix and the recovery suggestions, to quote it
+/// inside another message.
 fn message_of(result: &ToolResult) -> String {
     let text: String = result
         .content
@@ -870,12 +869,13 @@ fn list_paths(paths: &[String]) -> String {
     }
 }
 
-/// What to do about a managed run that has ended. The error names the run.
+/// What to do when no game runs that a call could reach.
 const NO_GAME_HINTS: &[&str] = &[
     "Start the game with godot_run_project, then call again",
     "For a game in the editor's Play mode, open the project with godot_launch_editor first",
 ];
 
+/// What to do about a managed run that has ended. The error names the run.
 const RUN_ENDED_HINTS: &[&str] = &[
     "Pass that run_id to godot_run_output to read everything the game printed before it ended",
     "Start the game again with godot_run_project",

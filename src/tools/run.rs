@@ -701,12 +701,12 @@ fn on_disk(path: &Path) -> Option<PathBuf> {
     Some(existing.canonicalize().ok()?.join(missing))
 }
 
-/// The sentence of the run's answer that says what is being recorded and how to finish it.
 /// The lines of a notice, for the `notes` of an answer.
 fn notes_of(notice: &str) -> Vec<&str> {
     notice.lines().filter(|line| !line.is_empty()).collect()
 }
 
+/// The sentence of the run's answer that says what is being recorded and how to finish it.
 fn movie_sentence(movie: &Movie, folder_made: bool) -> String {
     let length = match movie.quit_after_frames {
         Some(frames) => format!(
