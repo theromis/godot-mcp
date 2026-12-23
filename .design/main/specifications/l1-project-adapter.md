@@ -1,6 +1,6 @@
 # Project Adapter
 
-**Version:** 1.1.2
+**Version:** 1.1.3
 **Status:** Stable
 **Layer:** concept
 
@@ -89,8 +89,8 @@ sequenceDiagram
 
 | Alias | Path | Purpose |
 | --- | --- | --- |
-| `[REGISTRY]` | `addons/godot_mcp/runtime/ops/rt_registry.gd` | Registration, refusal and outcome rules (planned) |
-| `[PROJECT-OPS]` | `addons/godot_mcp/runtime/ops/rt_project.gd` | Adapter loading, status, state reads and commands (planned) |
+| `[REGISTRY]` | `addons/godot_mcp/runtime/ops/rt_registry.gd` | Registration, refusal and outcome rules |
+| `[PROJECT-OPS]` | `addons/godot_mcp/runtime/ops/rt_project.gd` | Adapter loading, status, state reads and commands |
 | `[GAME]` | `src/tools/game/` | The two tools |
 | `[E2E]` | `tests/runtime_e2e_test.rs` | Real-game proof with a fixture adapter |
 
@@ -102,3 +102,4 @@ sequenceDiagram
 | 1.1.0 | 2026-10-29 | Agent (magic.run) | [MODIFIED] PA-9: a provider or handler that awaits is not supported and fails through PA-6; the first version assumed it would hand back at its first `await`, which a real engine contradicts (measured by the feasibility test). Stable → RFC → Stable after Post-Update Review. |
 | 1.1.1 | 2026-11-05 | Agent (magic.spec) | Removed the `[ADDED]` and `[MODIFIED]` markers from the body: the history rows carry what changed. No requirement changed. |
 | 1.1.2 | 2026-11-05 | Agent (magic.spec) | The mentions of a tool outside the technology scope are gone: the contract is described by itself, and the compatibility promise and the comparisons with that tool are removed. No requirement of the adapter changed. |
+| 1.1.3 | 2026-12-23 | Agent (magic.spec) | The two files of the runtime are no longer marked as planned: they exist. No requirement changed. |

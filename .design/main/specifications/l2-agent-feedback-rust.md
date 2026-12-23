@@ -1,6 +1,6 @@
 # Agent Feedback Channel (Rust)
 
-**Version:** 1.1.1
+**Version:** 1.2.0
 **Status:** Stable
 **Layer:** implementation
 **Implements:** l1-agent-feedback.md
@@ -148,6 +148,10 @@ scrub(text, context) -> text
        sk- xoxb- xoxp- or AKIA and has at least 8 more characters, the value of 8 or more
        characters after the word Bearer, and any run of 32 or more letters and digits that
        contains both a letter and a digit
+     a value given to a name of a secret (password, passwd, pwd, passphrase, secret, token,
+       api_key, access_key, private_key; after =, : or :=, in JSON, in a typed declaration, or after
+       an option such as --password), and everything between :// and the last @ of a URL except a
+       plain user name before the colon
   6. neutralize Markdown for the tracker:
        "@" followed by a word character  ->  "@" + zero-width space
        "#" followed by digits            ->  "#" + zero-width space + digits
@@ -297,3 +301,4 @@ Both calls run with prompts, colour and the update notice switched off through t
 | 1.0.2 | 2026-10-16 | Agent (magic.run) | Recorded implementation decisions: module map with the journal and the tool submodule, mode-to-catalog cell, home directory shortened only once the project is known, delimiter set of the path step, stand-in provided as an example target. |
 | 1.1.0 | 2026-10-21 | Agent (magic.spec) | [MODIFIED] An unknown `GODOT_MCP_FEEDBACK` value selects `draft` instead of the default `full` (FB-10). Source: simulation QA of 2026-10-21 (Q11). Stable → RFC → Stable after Post-Update Review. |
 | 1.1.1 | 2026-11-05 | Agent (magic.spec) | The modules of the channel are in Canonical References. No requirement changed. |
+| 1.2.0 | 2026-12-23 | Agent (magic.spec) | [MODIFIED] §5.5 step 5: values given to names of secrets and the credentials of a URL. Source: the simulation QA of 2026-12-22. Stable → RFC → Stable after Post-Update Review. |

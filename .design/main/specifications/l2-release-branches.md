@@ -1,6 +1,6 @@
 # Supported Versions & Release Procedure
 
-**Version:** 2.0.0
+**Version:** 2.0.1
 **Status:** Stable
 **Layer:** implementation
 **Implements:** l1-release-lines.md
@@ -67,7 +67,7 @@ The concept fixes what the range is and how a change is proven against it. This 
 ```plaintext
 addons/godot_mcp/plugin.gd     MIN_MAJOR = 4, MIN_MINOR = 5 (oldest supported), TESTED_MINOR = 8 (newest tested)
 project.godot                  config/features first entry "4.<MIN_MINOR>": the development project is saved with the oldest supported Godot
-.github/godot-version          engine build of the newest tested version (4.8-beta2): CI's main job
+.github/godot-version          engine build of the newest tested version (4.8-stable): CI's main job
 .github/workflows/ci.yml       godot-versions matrix: the builds of every older supported minor version (4.5.2-stable, 4.6.3-stable, 4.7.2-stable)
 Cargo.toml, Cargo.lock         version = "X.Y.Z" (development: "X.Y.Z-dev")
 addons/godot_mcp/plugin.cfg    version="<same string>"
@@ -182,3 +182,4 @@ Standing rules in the skill: tagging and pushing need the explicit approval of a
 | 1.0.3 | 2026-10-20 | Agent (magic.spec) | [MODIFIED] Release title `godot-mcp X.Y.Z (Godot M.N)`; installers select a line's release by its tag, not by its title. |
 | 1.1.0 | 2026-10-20 | Agent (magic.spec) | [MODIFIED] One release per number holding the files of every supported line: release tag `vX.Y.Z`, line tags as anchors, `.github/lines`, `release-set.sh`, plan/verify/build/publish workflow, procedures C and D, one changelog on `master`. Replaces one release per line (0.5.0), after comparing with Godot add-ons that ship binaries. |
 | 2.0.0 | 2026-11-20 | Agent (magic.spec) | Rewritten (major) with the parent for one build: no branch per Godot version, no line tags, no `-godotM.N` file names, no `+godot.M.N` version metadata, no carry procedure, no `.github/lines`, no per-line deviations table; added the range files and their consistency test, the `godot-versions` CI matrix, a release made once from `master`, and the skill procedures A land, B release, C support a new Godot version, D drop the oldest; the retired branches, tags and releases are history. The whole file was replaced rather than edited in sections (its sections, tables and invariants all changed; it was 206 lines). RL-n rows follow the parent's renumbered meanings. Stable → RFC by the parent's amendment (C12) → Stable after Post-Update Review. |
+| 2.0.1 | 2026-12-23 | Agent (magic.spec) | The newest tested build is 4.8-stable. No requirement changed. |

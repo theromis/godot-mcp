@@ -1,6 +1,6 @@
 # Test Suite
 
-**Version:** 1.8.1
+**Version:** 1.9.0
 **Status:** Stable
 **Layer:** implementation
 **Implements:** l1-quality-assurance.md
@@ -23,7 +23,7 @@ Tells a contributor where a new test belongs and which environment variables the
 
 - Opt-in tests are marked ignored and read `GODOT_PATH` (and, on Windows, `GODOT_CONSOLE_PATH`, whose console binary is used to start the editor so its log can be shown on failure). A `.env` file fills in only variables that were not exported, so testing a specific Godot version means exporting both.
 - A `.env` with double-quoted Windows paths does not load; export the variables instead.
-- Editor end-to-end tests run with `--test-threads=2` in CI. Locally every ignored suite runs with `--test-threads=1`: windowed and process-heavy tests interfere in parallel.
+- Every ignored suite runs with `--test-threads=1`, locally and in CI: windowed and process-heavy tests interfere in parallel (`ci_runs_the_end_to_end_suites_one_test_at_a_time`).
 - CI runs the editor, addon export, runtime, scenario and export suites on every supported Godot version.
 
 ## 4. Invariant Compliance
@@ -35,7 +35,7 @@ Tells a contributor where a new test belongs and which environment variables the
 | QA-3 Editor changes on a real editor | `editor_e2e_test` and `addon_export_test` (ignored by default) are mandatory when the addon changes (and `runtime_e2e_test` when the runtime component or the game and language-server tools change), before the commit with the Godot build named in `.github/godot-version` (the newest tested version), and in CI on every older supported version too. `export_e2e_test` is mandatory when the export tools or the headless runner change; it also holds the headless import parameter tests. |
 | QA-4 Real dependencies opt-in | `tests/common/mod.rs` provides `MockBridge` (scriptable WebSocket editor), `fake_godot` (prints to stdout/stderr), `sleeping_godot` (stays alive), `project_dir`, `free_port`, `fake_gh` / `FakeGh` (a scripted stand-in for the GitHub client, built from `examples/fake_gh.rs`), and a `Session` that drives the real server binary over stdio. |
 | QA-5 Guards proven | Guard tests: loopback + token (`bridge_is_loopback_only_and_requires_the_token`), stdout purity (`cli_fallback_keeps_stdout_clean`), path confinement and injection (`tools_test.rs`, `paths.rs` unit tests incl. a Unix symlink test), detachment (`detach_test.rs`, process-group unit test), undo fidelity and scene confinement (e2e); events only for authenticated peers (`bridge_sends_events_only_to_peers_that_sent_the_token`, `bridge_closes_peers_that_do_not_authenticate`, `bridge_caps_its_connections`, `a_flood_of_connections_does_not_push_out_a_new_client`), links that lead out of the project (`a_dangling_symlink_cannot_lead_out_of_the_project`, `a_backslash_in_a_link_name_does_not_hide_the_link`, `create_script_does_not_write_through_a_dangling_link_out_of_the_project`) and the project's `.env` (`a_project_dotenv_file_may_not_choose_programs_secrets_or_outside_folders`) |
-| QA-6 Every platform, every push | `ci.yml` runs on pushes to `master` (and to the retired `godot-v*` branches) and on pull requests: matrix on ubuntu-24.04, windows-latest, macos-latest; a Linux Godot job with the build from `.github/godot-version`; and the `godot-versions` matrix, one Linux job per older supported Godot build. |
+| QA-6 Every platform, every push | `ci.yml` runs on pushes to `master` (and to the retired `godot-v*` branches) and on pull requests: matrix on ubuntu-24.04, windows-latest, macos-latest; a Linux Godot job with the build from `.github/godot-version`; and the `godot-versions` matrix, one Linux job per older supported Godot build. The running-game suite also runs on a Windows runner (`godot-windows`) with `GODOT_MCP_TEST_NO_WINDOW=1`, which skips the tests that need a window, because paths, pipes and process ends differ there. |
 | QA-7 Version-portable editor code | Covered by running the e2e suites on every supported Godot build; the addon guards APIs missing from the first release of the oldest supported version (4.5.0) with `has_method()` (the version-dependent forms are listed in [l2-release-branches.md](l2-release-branches.md) §5.3). |
 
 ## 5. Detailed Design
@@ -135,3 +135,4 @@ Unit tests live next to the code in `src/paths.rs`, `src/validation.rs`, `src/cl
 | 1.7.2 | 2026-11-05 | Agent (magic.spec) | CI runs the scenario suite, one step after the runtime suite; the contributor and agent guides already name it for changes to the scenario tool. |
 | 1.8.0 | 2026-11-20 | Agent (magic.spec) | Modified for one build serving every supported Godot version: QA-3, QA-6 and QA-7 rows (the `godot-versions` CI matrix, the newest tested build before the commit), the version sync test covers the supported-versions declaration instead of line identity, the steward test file also drives `release-set.sh`, CI runs the export suite. Stable → RFC → Stable after Post-Update Review; the parent's amendment (C12) applied and lifted in the same pass. |
 | 1.8.1 | 2026-12-11 | Agent (magic.spec) | Named the guard tests of the bridge peers, the link walk and the project's `.env` in QA-5. Source: pull request 208. Stable → RFC → Stable after Post-Update Review. |
+| 1.9.0 | 2026-12-23 | Agent (magic.spec) | [MODIFIED] One test thread everywhere and the Windows job of the running-game suite. Source: the simulation QA of 2026-12-22. Stable → RFC → Stable after Post-Update Review. |

@@ -1,6 +1,6 @@
 # CI & Release Pipeline
 
-**Version:** 1.6.0
+**Version:** 1.6.1
 **Status:** Stable
 **Layer:** implementation
 **Implements:** l1-distribution.md
@@ -51,7 +51,7 @@ Release mechanics are spread over several files (two workflows, a shell script, 
 ```plaintext
 .github/
 ├── godot-version               Godot build of the newest tested version, read by the main editor job
-├── workflows/ci.yml            fmt, clippy, tests (3 OS), editor job on the newest tested Godot, godot-versions matrix on the older ones
+├── workflows/ci.yml            fmt, clippy, tests (3 OS), editor job on the newest tested Godot, godot-windows (the running-game suite on Windows), godot-versions matrix on the older ones
 ├── workflows/release.yml       plan → verify, addon, build (4 targets) → one GitHub Release
 ├── workflows/branch-cleanup.yml  deletes finished branches after a merge and weekly
 ├── scripts/prune-branches.sh   which branches are finished, and the deletion (dry run available)
@@ -108,3 +108,4 @@ addons/godot_mcp/plugin.cfg      addon version
 | 1.4.1 | 2026-11-05 | Agent (magic.spec) | Removed the `[ADDED]` and `[MODIFIED]` markers from the body: the history rows carry what changed. No requirement changed. |
 | 1.5.0 | 2026-11-20 | Agent (magic.spec) | Modified for one build: the editor job and the `godot-versions` matrix run every supported Godot version; DS-1, DS-3, DS-5, DS-7 and DS-10 rows describe one release made from `master` (plain tag, manifests at `X.Y.Z`, five files without a Godot version, approval of one commit and tag); the carry-related files (`.github/lines`) and the per-line wording are removed. Stable → RFC → Stable after Post-Update Review; the parent's amendment (C12) applied and lifted in the same pass. |
 | 1.6.0 | 2026-12-11 | Agent (magic.spec) | [MODIFIED] The DS-7 row: private security reports are looked at before the release approval and closed out after the release. Source: pull request 233. Stable → RFC → Stable after Post-Update Review. |
+| 1.6.1 | 2026-12-23 | Agent (magic.spec) | The file list names the Windows job of the running-game suite. No requirement changed. |

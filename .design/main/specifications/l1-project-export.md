@@ -1,6 +1,6 @@
 # Project Export
 
-**Version:** 1.3.0
+**Version:** 1.3.1
 **Status:** Stable
 **Layer:** concept
 
@@ -52,7 +52,7 @@ Before these tools an agent could build and run a game but not ship it: presets 
 
 | Alias | Path | Purpose |
 | --- | --- | --- |
-| `[TOOLS]` | `src/tools/export.rs` | The three tools: schemas, preset requests, output checks, answers |
+| `[TOOLS]` | `src/tools/export.rs` | The four tools: schemas, preset requests, output checks, answers |
 | `[PACK-RUN]` | `src/tools/pack_run.rs` | The pack smoke run (EX-8) |
 | `[ENGINE]` | `src/cli_runner.rs` | The headless import and export runs and the preset script |
 | `[E2E]` | `tests/export_e2e_test.rs` | A preset created, changed and used for a pack export on a real engine; an unusable template |
@@ -67,3 +67,4 @@ Before these tools an agent could build and run a game but not ship it: presets 
 | 1.1.0 | 2026-11-27 | Agent (magic.spec) | [ADDED] EX-8 (a smoke run of an exported pack). [MODIFIED] EX-1: a preset's resource filter and file list. Source: pull requests 150 and 151. Stable → RFC → Stable after Post-Update Review. |
 | 1.2.0 | 2026-12-02 | Agent (magic.spec) | [ADDED] EX-9 (an export may run another editor executable, `godot_path`) and its decision. Source: exporting a preset of a custom watchOS engine build. Stable → RFC → Stable after Post-Update Review. |
 | 1.3.0 | 2026-12-11 | Agent (magic.spec) | [MODIFIED] EX-1 (option names with `@`, Color options), EX-4 (a bundle or an Xcode project as output) and EX-6 (the kind of output). Source: pull requests 221, 226 and 231. Stable → RFC → Stable after Post-Update Review. |
+| 1.3.1 | 2026-12-23 | Agent (magic.spec) | The reference to the tools counts four of them. No requirement changed. |

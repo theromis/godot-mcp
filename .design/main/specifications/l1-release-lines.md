@@ -1,6 +1,6 @@
 # Supported Godot Versions & One Build
 
-**Version:** 2.0.0
+**Version:** 2.0.1
 **Status:** Stable
 **Layer:** concept
 
@@ -29,7 +29,7 @@ The risk the lines removed is not gone, so the single build keeps its answer to 
 ## 2. Constraints & Assumptions
 
 - Godot's patch releases of one minor version (4.6.0 to 4.6.3) keep the editor API the addon uses; a supported minor version covers every patch release of it.
-- State on 2026-11-20: the newest stable releases are 4.5.2, 4.6.3 and 4.7.2; 4.8 is in beta (4.8-beta2) and is the newest version the suites run against.
+- State on 2026-12-23: the newest stable releases are 4.5.2, 4.6.3, 4.7.2 and 4.8; 4.8 is the newest version the suites run against.
 - Releases made before the range model are history and unsupported. Releases 0.1.0 to 0.4.0 were one build for 4.5 and newer; releases 0.5.1 to 0.15.0 were built once per Godot version from release lines (branches `godot-v4.5`, `godot-v4.6`, `godot-v4.7`, tags `vX.Y.Z+godot.M.N`, files ending in `-godotM.N`). Release 0.5.0 was published once per line and withdrawn, its tags kept so the number is never reused.
 - Out of scope: running a server and an addon of different releases together; the server and the addon of one release carry the same number (DS-1), so a mismatch is visible in every version report.
 - **Assumption (forecast):** a Godot minor version newer than the newest tested one is not refused: the addon starts and warns, because the editor API is stable across minor versions far more often than not and a refusal would block users on every Godot release day. Runner-up: refuse every untested version. Override: `/magic.spec amend l1-release-lines.md "refuse untested Godot versions"`.
@@ -60,7 +60,7 @@ The risk the lines removed is not gone, so the single build keeps its answer to 
 | 4.5 | oldest supported | 4.5.2-stable |
 | 4.6 | supported | 4.6.3-stable |
 | 4.7 | supported | 4.7.2-stable |
-| 4.8 | newest tested | 4.8-beta2 |
+| 4.8 | newest tested | 4.8-stable |
 | newer than 4.8 | starts with a warning | not tested |
 | older than 4.5 | refused | not supported |
 
@@ -143,3 +143,4 @@ Branches `godot-v4.5`, `godot-v4.6` and `godot-v4.7`, their `vX.Y.Z+godot.M.N` t
 | 1.1.0 | 2026-10-20 | Agent (magic.spec) | [MODIFIED] RL-3, RL-7, RL-8, RL-9, RL-10, RL-11: one release per number containing the files of every supported line, the release named by its number alone; replaces one release per line after the first release showed three near-identical entries per version. Reviewed against the practice of Godot add-ons that ship binaries. |
 | 1.1.1 | 2026-11-02 | Agent (magic.spec) | The example of add-ons that publish one release per project version no longer names a third-party add-on the project has no use for. No requirement changed. |
 | 2.0.0 | 2026-11-20 | Agent (magic.spec) | Rewritten (major) for one build serving Godot 4.5 to 4.8 from the default branch; the release lines, their branches, line tags, `-godotM.N` file names, the `+godot.M.N` version metadata, carrying between branches and `.github/lines` are gone. Source: CI showed one codebase passing every suite on every version, the lines differing only in tolerant call forms and identity files. RL-1 to RL-12 keep their numbers with new meaning: RL-1 one codebase (was one line per Godot minor version), RL-2 one declared range (was development line on the default branch), RL-3 the version names no Godot version (was the line in the version), RL-4 range-exact gate, RL-5 verified on every supported version, RL-6 one portable change (was routing by affected lines), RL-7 nothing unverified is released (the no-silent-gaps check has no subject without branches), RL-8 one release one number, RL-9 latest release serves every version, RL-10 one published range (was the line table), RL-11 few places hold the range, RL-12 support ends by decision and retired lines stay as history. The previous Assumption about planning on the development line only is dropped: there is one line. Stable → RFC → Stable after Post-Update Review; C12 quarantine of l2-release-branches.md applied and lifted in the same pass. |
+| 2.0.1 | 2026-12-23 | Agent (magic.spec) | The state of Godot's releases: 4.8 is stable, and the suites run on it. No requirement changed. |

@@ -1,6 +1,6 @@
 # Code Intelligence
 
-**Version:** 1.1.1
+**Version:** 1.2.0
 **Status:** Stable
 **Layer:** concept
 
@@ -22,12 +22,12 @@ GDScript diagnostics, symbols, completion, definitions and references for an age
 
 - Godot's server speaks the Language Server Protocol over TCP and is part of the editor, so a Godot executable is required; the server does not implement a language server of its own.
 - Godot reads the length header strictly: a frame carries only `Content-Length`.
-- Lines and columns are 1-based at the tool boundary, as in the editor.
+- Lines and columns are 1-based at the tool boundary, as in the editor. This holds for every position in an answer as well as in a question.
 - [DR] CI-7 compares projects through the editor bridge (its reported project directory), because the language server does not say which project it serves. Without a bridge answer nothing shows a mismatch and the server on the port is used as before. Rejected: refusing every server that cannot be proven right (a private editor start for every user whose plugin is off), and asking the language server for its root (not offered).
 
 ## 3. Core Invariants
 
-- **CI-1** Answers come from Godot's language server. The tools never guess, cache a stale answer as current, or fall back to a pattern match.
+- **CI-1** Answers come from Godot's language server. The tools never guess, cache a stale answer as current, or fall back to a pattern match. A completion list too long for an answer is narrowed by the part of the name already written and cut, and the answer says how many there were.
 - **CI-2** Silence is not success. A diagnostics request the server does not answer in time is an error; it never reports a clean file.
 - **CI-3** Script paths are `res://` paths inside the project, checked like every other path the tools take.
 - **CI-4** A language server started for the tools is the server's own child: it gets no handle to the server's standard streams, does not outlive the server, and is private to it.
@@ -55,3 +55,4 @@ GDScript diagnostics, symbols, completion, definitions and references for an age
 | 1.0.0 | 2026-10-21 | Agent (magic.spec) | Specified after pull request 6 merged (diagnostics, symbols, completion, definition, references). |
 | 1.1.0 | 2026-10-21 | Agent (magic.spec) | [ADDED] CI-7 (a language server that the bridge shows to serve another project is not used). Source: simulation QA of 2026-10-21 (Q9); impossible positions are covered by TL-1 (Q22). Stable → RFC → Stable after Post-Update Review. |
 | 1.1.1 | 2026-11-05 | Agent (magic.spec) | Removed the `[ADDED]` and `[MODIFIED]` markers from the body: the history rows carry what changed. No requirement changed. |
+| 1.2.0 | 2026-12-23 | Agent (magic.spec) | [MODIFIED] Positions in answers count from 1 for every query, and CI-1 says how a long completion list is shortened. Source: the simulation QA of 2026-12-22. Stable → RFC → Stable after Post-Update Review. |

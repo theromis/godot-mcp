@@ -1,6 +1,6 @@
 # MCP Server Core
 
-**Version:** 1.7.0
+**Version:** 1.8.0
 **Status:** Stable
 **Layer:** concept
 
@@ -31,12 +31,12 @@ An MCP client (Claude Code, Claude Desktop, Cursor, VS Code, Antigravity) treats
 ## 3. Core Invariants
 
 - **MCP-1 Pristine protocol channel.** Standard output carries only complete JSON-RPC frames, one per line. Every diagnostic goes to standard error. Any child process started by the server gets no handle to the protocol channel.
-- **MCP-2 One answer per request.** Every request with a valid id receives exactly one response — except a request the client cancelled, which receives none. Notifications never receive a response.
+- **MCP-2 One answer per request.** Every request with a valid id receives exactly one response — except a request the client cancelled, which receives none. Notifications never receive a response. A tool call that ends abnormally inside the server is answered with an internal error, so its caller never waits for a response that cannot come.
 - **MCP-3 No head-of-line blocking.** A slow or stalled tool call never delays `initialize`, `ping`, `tools/list`, or any other tool call. Tool calls run independently of the request reader.
 - **MCP-4 Cancellation.** A `notifications/cancelled` for an in-flight request stops its work and suppresses its response.
-- **MCP-5 Error contract.** Malformed input is answered with the standard JSON-RPC codes (parse error, invalid request, method not found, invalid params), preserving the request id when it is valid. A tool that fails returns a normal result flagged as an error whose text states what failed and lists at least one actionable recovery step. When the kind of failure is known, the same result also carries it as structured data, a stable code and the message, so a client can act without reading the text; a code is part of the public interface and its meaning does not change when a message is reworded.
+- **MCP-5 Error contract.** Malformed input is answered with the standard JSON-RPC codes (parse error, invalid request, method not found, invalid params), preserving the request id when it is valid. A tool that fails returns a normal result flagged as an error whose text states what failed and lists at least one actionable recovery step. When the kind of failure is known, the same result also carries it as structured data, a stable code and the message, so a client can act without reading the text; a code is part of the public interface and its meaning does not change when a message is reworded. A successful tool call answers one JSON object: what was done is in fields, the same ones with and without an editor, a sentence for a person is in `message`, and paths of the host are written with `/`. The exceptions are a picture, a warning about lost data that stands before the object, and the feedback tools, whose text is shown to the person.
 - **MCP-6 Version negotiation.** `initialize` echoes the client's protocol revision when supported, otherwise answers with the newest supported revision.
-- **MCP-7 Forgiving configuration.** An empty configuration value means "not set" (copied templates with blank placeholders must start the server). A configuration file that exists but cannot be parsed is reported on the diagnostics channel and ignored; it never stops the server. Removed settings left in the environment are ignored.
+- **MCP-7 Forgiving configuration.** An empty configuration value means "not set" (copied templates with blank placeholders must start the server). A configuration file that exists but cannot be parsed is reported on the diagnostics channel and ignored; it never stops the server. Removed settings left in the environment are ignored. A port that is not a number from 1 to 65535 is named with the place it was set in and ignored in favour of the next source, by the server and by the addon alike; only a wrong port on the command line, typed for this start, stops the server.
 - **MCP-8 No crash paths.** Production code paths never abort the process on recoverable conditions; failures are typed errors converted into protocol errors or tool errors. Shared state survives a panicking task.
 - **MCP-9 Graceful shutdown.** When the client closes the input stream, calls already running are allowed to finish and their responses are flushed before exit.
 
@@ -61,7 +61,7 @@ sequenceDiagram
     R->>T: abort task 9, no response
 ```
 
-- The reader classifies each line as request, notification, or invalid message.
+- The reader classifies each line as request, notification, or invalid message. `tools/list` and `tools/call` are served whether or not the client has sent `initialize`, which helps clients of newer protocol revisions.
 - `tools/call` is validated synchronously (tool name present and known), then executed as an independent task registered under the JSON text of its id.
 - A single writer serializes responses so concurrent tasks never interleave partial lines.
 
@@ -85,6 +85,8 @@ sequenceDiagram
 | `GODOT_DEBUG_PORT` | Editor bridge port; the `--debug-port` option wins over it; an empty value means unset | when unset: derived from the path of the project found from the working directory, as the editor derives it (BR-13 of [l1-editor-bridge.md](l1-editor-bridge.md)); `9333` when no project is found |
 | `GODOT_MCP_TOKEN` | Shared bridge secret override | generated by the editor |
 | `GODOT_CONSOLE_PATH` | Windows console wrapper; reserved, read only by the editor end-to-end tests | unset |
+| `GODOT_MCP_GODOT_PATHS` | More editor executables an export may run when a call names one (EX-9 of [l1-project-export.md](l1-project-export.md)); the `--godot-paths` option wins over it | unset: only `GODOT_PATH` |
+| `GODOT_MCP_LSP_PORT` | Port of a running editor's GDScript language server ([l1-code-intelligence.md](l1-code-intelligence.md)) | `6005` |
 | `GODOT_MCP_FEEDBACK` | Agent feedback channel: `off`, `draft` (notes and drafts only) or `full` (adds submission after the human's approval) | `full` |
 | `GODOT_MCP_GH_PATH` | GitHub command-line client used for submission | `gh` on `PATH` |
 | `GODOT_MCP_MOVIE_DIR` | A folder outside the project that Movie Maker recordings may be written to; the `--movie-dir` option wins over it, and an empty value means unset | unset: recordings stay inside the project |
@@ -122,3 +124,4 @@ sequenceDiagram
 | 1.5.0 | 2026-11-19 | Agent (magic.spec) | [ADDED] `GODOT_MCP_MOVIE_DIR` in the configuration table. Source: pull request 160. Stable → RFC → Stable after Post-Update Review. |
 | 1.6.0 | 2026-11-27 | Agent (magic.spec) | [MODIFIED] MCP-5: a known kind of failure is also a structured code. Source: pull request 190. Stable → RFC → Stable after Post-Update Review. |
 | 1.7.0 | 2026-12-11 | Agent (magic.spec) | [MODIFIED] The configuration sources: the person's own settings file may set everything, the working directory's `.env` only three settings, no parent directory is read and no variable the server does not read is applied. Source: pull request 208. Stable → RFC → Stable after Post-Update Review. |
+| 1.8.0 | 2026-12-23 | Agent (magic.spec) | [ADDED] The keys `GODOT_MCP_GODOT_PATHS` and `GODOT_MCP_LSP_PORT`, which existed and were missing here. [MODIFIED] MCP-2 (a call that ends abnormally is answered), MCP-5 (the shape of a successful answer), MCP-7 (a wrong port). Source: the simulation QA of 2026-12-22. Stable → RFC → Stable after Post-Update Review. |

@@ -1,6 +1,6 @@
 # GDScript Language Server Client
 
-**Version:** 1.3.1
+**Version:** 1.4.0
 **Status:** Stable
 **Layer:** implementation
 **Implements:** l1-code-intelligence.md
@@ -27,7 +27,7 @@ Godot's language server has two quirks that decide the design: it rejects a `Con
 
 | L1 Invariant | Implementation |
 | --- | --- |
-| CI-1 Godot's answers | `LspHub` forwards the server's replies and published diagnostics; the only transformation is shifting 0-based positions to 1-based (`shift_diagnostics`). |
+| CI-1 Godot's answers | `LspHub` forwards the server's replies and published diagnostics; positions are shifted from 0-based to 1-based in every answer (`count_from_one`), and `compact_completion` in `tools/code.rs` reduces a suggestion to its label, kind, inserted text and detail, at most 200 of them. |
 | CI-2 Silence is not success | `diagnostics` clears the stored list, opens the document, and polls up to 8 s for the published list; no answer is a timeout error, not an empty result. |
 | CI-3 Project paths | `tools/code.rs` resolves `script_path` through `resolve_in_project` before the client sees it; line and column must be at least 1 and fit in 32 bits (`position_arg`, the range rule of TL-1). |
 | CI-4 Private child | `connect_or_start` tries the configured port first (400 ms) and keeps that server only when it serves the call's project (CI-7). If nothing answers it starts the command of `private_editor_command`: `godot --headless --editor --lsp-port <port> --path <project>` with null standard streams, `kill_on_drop` and `GODOT_MCP_NO_BRIDGE=1` (the addon, if the project has it enabled, then opens no bridge in that editor), waits up to 60 s for the port, and stops the editor when the hub is dropped. Starting is serialized (`starting`), so concurrent first calls share one editor; a client the server closed (`closed`) or whose writer is gone is replaced by the next call. A private editor never learns about scripts written after it started (`didSave` and `workspace/didChangeWatchedFiles` change nothing in a headless editor), so the hub keeps the modification time and size of every `.gd` file and of `project.godot` from its start (`script_stamp`, skipping hidden directories and `.gdignore`) and starts it again when they differ, not counting the file asked about, which is sent with its text. `diagnostics_if_reachable` restarts such a stale editor instead of falling back to the headless check. |
@@ -76,3 +76,4 @@ The URI sent is built from the canonical path without the Windows verbatim prefi
 | 1.2.1 | 2026-10-22 | Agent (magic.run) | CI-7 row as built (`external_ok`, `editor_may_serve`) with the evidence of the check. No requirement changed. |
 | 1.3.0 | 2026-10-29 | Agent | [MODIFIED] CI-7: a language server that reports another project (`gdscript_client/changeWorkspace`) is refused. [MODIFIED] CI-4: a private editor is started again when the project's scripts changed. Source: Frog World, diagnostics from the editor of another project on 6005. |
 | 1.3.1 | 2026-11-05 | Agent (magic.spec) | Removed the `[ADDED]` and `[MODIFIED]` markers from the body: the history rows carry what changed. No requirement changed. |
+| 1.4.0 | 2026-12-23 | Agent (magic.spec) | [MODIFIED] CI-1: the shift covers every answer, and completions are compact. Source: the simulation QA of 2026-12-22. Stable → RFC → Stable after Post-Update Review. |
