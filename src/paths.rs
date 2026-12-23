@@ -194,14 +194,7 @@ pub fn same_directory(a: &Path, b: &Path) -> bool {
         } else {
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
         };
-        let mut text = host_text(&resolved);
-        if let Some(rest) = text.strip_prefix("//?/") {
-            // `\\?\UNC\host\share` is another spelling of `\\host\share`.
-            text = match rest.get(..4) {
-                Some(head) if head.eq_ignore_ascii_case("UNC/") => format!("//{}", &rest[4..]),
-                _ => rest.to_string(),
-            };
-        }
+        let mut text = shown_path(&resolved);
         while text.len() > 1 && text.ends_with('/') {
             text.pop();
         }
@@ -211,6 +204,22 @@ pub fn same_directory(a: &Path, b: &Path) -> bool {
         text
     }
     normalized(a) == normalized(b)
+}
+
+/// An absolute path as an answer shows it: the way the editor writes one, with `/` on every
+/// system and without the Windows verbatim prefix, which some programs refuse.
+pub fn shown_path(path: &Path) -> String {
+    let text = host_text(path);
+    if !cfg!(windows) {
+        return text;
+    }
+    match text.strip_prefix("//?/") {
+        Some(rest) => match rest.get(..4) {
+            Some(head) if head.eq_ignore_ascii_case("UNC/") => format!("//{}", &rest[4..]),
+            _ => rest.to_string(),
+        },
+        None => text,
+    }
 }
 
 /// `path` as text with the separators of this system read as `/`: on Windows `\` too, while on

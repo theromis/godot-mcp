@@ -9,7 +9,7 @@ use super::{
 use crate::error::McpError;
 use crate::godot::movie::{DEFAULT_MOVIE_FPS, MAX_MOVIE_FPS, MAX_MOVIE_FRAMES, Movie, MovieFormat};
 use crate::godot::{ProcessStart, stale_imports};
-use crate::paths::{check_output, resolve_in_project, same_directory};
+use crate::paths::{check_output, resolve_in_project, same_directory, shown_path};
 use crate::protocol::ToolResult;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -207,19 +207,22 @@ impl ToolManager {
         // godot_stop_project / godot_get_run_status, unlike a spawned process.
         let bridge_params = json!({ "scene_path": scene.unwrap_or("") });
         match self.bridge.send_command("run_project", bridge_params).await {
-            Ok(result) => {
-                return with_notice(
-                    ToolResult::text(format!(
-                        "Project running via live editor:\n{}{}",
-                        serde_json::to_string_pretty(&result).unwrap_or_default(),
-                        if string_list(args.get("breakpoints")).is_empty() {
-                            ""
-                        } else {
-                            "\nWARNING: the breakpoints were not set: the editor's Play mode uses its own. Pass mode \"process\" to stop at them."
-                        }
-                    )),
-                    &notice,
+            Ok(mut answer) => {
+                let mut notes = notes_of(&notice);
+                if !string_list(args.get("breakpoints")).is_empty() {
+                    notes.push(
+                        "WARNING: the breakpoints were not set: the editor's Play mode uses its own. Pass mode \"process\" to stop at them.",
+                    );
+                }
+                answer["run_id"] = json!("editor");
+                answer["mode"] = json!("editor");
+                answer["message"] = json!(
+                    "The project runs in the editor's Play mode. Stop it with godot_stop_project."
                 );
+                if !notes.is_empty() {
+                    answer["notes"] = json!(notes);
+                }
+                return ToolResult::json(&answer);
             }
             // Only a missing editor justifies spawning a separate process.
             Err(McpError::BridgeUnavailable(_)) => {}
@@ -302,25 +305,34 @@ impl ToolManager {
             )
             .await
         {
-            Ok(info) => with_notice(
-                ToolResult::text(format!(
-                    "Spawned a managed Godot process (PID: {}, run_id: {}). Stop it with godot_stop_project. Project: '{}'.
-{}{}",
-                    info.pid,
-                    info.id,
-                    path.display(),
-                    if held {
-                        "Held at its first physics tick: advance it with godot_game_physics (step), and resume or stop the run when done."
-                    } else {
-                        "Not held: the game runs on its own."
-                    },
-                    movie
-                        .as_ref()
-                        .map(|movie| movie_sentence(movie, movie_folder_made))
-                        .unwrap_or_default()
-                )),
-                &notice,
-            ),
+            Ok(info) => {
+                let mut answer = json!({
+                    "run_id": info.id,
+                    "pid": info.pid,
+                    "mode": "process",
+                    "held": held,
+                    "project_dir": shown_path(&path),
+                    "message": format!(
+                        "Spawned a managed Godot process (PID: {}, run_id: {}). Stop it with godot_stop_project. {}{}",
+                        info.pid,
+                        info.id,
+                        if held {
+                            "Held at its first physics tick: advance it with godot_game_physics (step), and resume or stop the run when done."
+                        } else {
+                            "Not held: the game runs on its own."
+                        },
+                        movie
+                            .as_ref()
+                            .map(|movie| movie_sentence(movie, movie_folder_made))
+                            .unwrap_or_default()
+                    ),
+                });
+                let notes = notes_of(&notice);
+                if !notes.is_empty() {
+                    answer["notes"] = json!(notes);
+                }
+                ToolResult::json(&answer)
+            }
             Err(error) => with_notice(
                 ToolResult::error(
                     format!("Failed to run project: {error}"),
@@ -686,6 +698,11 @@ fn on_disk(path: &Path) -> Option<PathBuf> {
 }
 
 /// The sentence of the run's answer that says what is being recorded and how to finish it.
+/// The lines of a notice, for the `notes` of an answer.
+fn notes_of(notice: &str) -> Vec<&str> {
+    notice.lines().filter(|line| !line.is_empty()).collect()
+}
+
 fn movie_sentence(movie: &Movie, folder_made: bool) -> String {
     let length = match movie.quit_after_frames {
         Some(frames) => format!(

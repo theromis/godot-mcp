@@ -5,7 +5,7 @@ use crate::error::McpError;
 use crate::godot::GameHub;
 use crate::journal::EvidenceKind;
 use crate::lsp::LspHub;
-use crate::paths::{is_valid_identifier, res_display, resolve_new_file};
+use crate::paths::{is_valid_identifier, res_display, resolve_new_file, shown_path};
 use crate::protocol::{Tool, ToolAnnotations, ToolContent, ToolResult};
 use crate::validation::{
     MAX_EXACT_INTEGER, inexact_integer, validate_arguments, whole_floats_to_integers,
@@ -258,10 +258,9 @@ impl ToolManager {
                 if let Some(fields) = result.as_object_mut() {
                     fields.remove("commands");
                 }
-                return ToolResult::text(format!(
-                    "Godot Engine (Live Editor Connected):\n{}",
-                    serde_json::to_string_pretty(&result).unwrap_or_default()
-                ));
+                result["source"] = json!("editor");
+                result["message"] = json!("Answered by the editor connected to this server.");
+                return ToolResult::json(&result);
             }
             // An editor that answers with an error (e.g. a token problem) must not be hidden.
             Err(error @ (McpError::ToolExecution(_) | McpError::CodedToolExecution { .. })) => {
@@ -272,9 +271,11 @@ impl ToolManager {
 
         // Fallback to CLI
         match self.cli.get_version().await {
-            Ok(ver) => ToolResult::text(format!(
-                "Godot Engine (Headless CLI):\nVersion: {ver}\nNote: Editor bridge is offline. Launch Godot Editor and enable Godot MCP Bridge plugin for live manipulation."
-            )),
+            Ok(version) => ToolResult::json(&json!({
+                "source": "godot",
+                "version_string": version,
+                "message": "Answered by the Godot executable: no editor is connected. Open the project with godot_launch_editor and enable the Godot MCP Bridge plugin to edit it live.",
+            })),
             Err(e) => ToolResult::error(
                 format!("Failed to retrieve Godot version: {e}"),
                 &[
@@ -343,7 +344,7 @@ impl ToolManager {
         };
 
         if let Some(open) = self.open_editor_of(&path).await {
-            return ToolResult::text(open);
+            return ToolResult::json(&open);
         }
 
         let launched = self.cli.launch_editor(&path).await.and_then(|child| {
@@ -352,10 +353,13 @@ impl ToolManager {
             Ok(pid)
         });
         match launched {
-            Ok(pid) => ToolResult::text(format!(
-                "Godot Editor launched successfully for '{}' (PID: {pid}).",
-                path.display()
-            )),
+            Ok(pid) => ToolResult::json(&json!({
+                "launched": true,
+                "already_open": false,
+                "pid": pid,
+                "project_dir": shown_path(&path),
+                "message": format!("Godot Editor launched for '{}' (PID: {pid}).", shown_path(&path)),
+            })),
             Err(e) => ToolResult::error(
                 format!("Failed to launch Godot Editor: {e}"),
                 &["Verify GODOT_PATH points to a working Godot executable"],
@@ -584,12 +588,16 @@ impl ToolManager {
                 ],
             ),
             ScriptCheck::Checked(report) => {
-                ToolResult::text(format!("{created}.\n{}{reload_note}", message_of(&report)))
+                let message = format!("{created}.\n{}{reload_note}", message_of(&report));
+                script_answer(&shown, &project.dir, Some(true), message)
             }
-            ScriptCheck::NoEngine(report) => ToolResult::text(format!(
-                "{created}. It was not validated: {}\nRun godot_validate_script once GODOT_PATH points to a working Godot.{reload_note}",
-                message_of(&report)
-            )),
+            ScriptCheck::NoEngine(report) => {
+                let message = format!(
+                    "{created}. It was not validated: {}\nRun godot_validate_script once GODOT_PATH points to a working Godot.{reload_note}",
+                    message_of(&report)
+                );
+                script_answer(&shown, &project.dir, None, message)
+            }
         }
     }
 
@@ -690,6 +698,22 @@ impl ToolManager {
 
 /// A result's text without the `Error: ` prefix and the recovery suggestions, to quote it
 /// inside another message.
+/// The answer about a script that was written; `valid` is `None` when no engine could check it.
+fn script_answer(
+    script_path: &str,
+    project: &Path,
+    valid: Option<bool>,
+    message: String,
+) -> ToolResult {
+    ToolResult::json(&json!({
+        "created": true,
+        "script_path": script_path,
+        "valid": valid,
+        "project_dir": shown_path(project),
+        "message": message,
+    }))
+}
+
 fn message_of(result: &ToolResult) -> String {
     let text: String = result
         .content
@@ -825,10 +849,8 @@ fn invalid_identifier(parameter: &str, value: &str) -> ToolResult {
     )
 }
 
+/// An error result with what was noticed on the way; a success lists it in `notes`.
 fn with_notice(mut result: ToolResult, notice: &str) -> ToolResult {
-    if notice.is_empty() {
-        return result;
-    }
     if let Some(crate::protocol::ToolContent::Text { text }) = result.content.first_mut() {
         text.push_str(notice);
     }

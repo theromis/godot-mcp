@@ -129,7 +129,7 @@ impl Movie {
                 // that was killed leaves the count it started with.
                 let finished = ended && header_frames.is_some_and(|frames| frames > 0);
                 json!({
-                    "path": self.path.display().to_string(),
+                    "path": crate::paths::shown_path(&self.path),
                     "format": "avi",
                     "fps": self.fps,
                     "quit_after_frames": self.quit_after_frames,
@@ -148,14 +148,14 @@ impl Movie {
                 let audio_bytes = audio.as_deref().and_then(file_size).unwrap_or(0);
                 let count = frames.len() as u64;
                 json!({
-                    "path": self.path.display().to_string(),
+                    "path": crate::paths::shown_path(&self.path),
                     "format": "png",
                     "fps": self.fps,
                     "quit_after_frames": self.quit_after_frames,
-                    "first_frame": frames.first().map(|frame| frame.display().to_string()),
-                    "last_frame": frames.last().map(|frame| frame.display().to_string()),
-                    "frame_pattern": png_pattern(&self.path).map(|pattern| pattern.display().to_string()),
-                    "audio": audio.as_ref().map(|audio| audio.display().to_string()),
+                    "first_frame": frames.first().map(|frame| crate::paths::shown_path(&frame)),
+                    "last_frame": frames.last().map(|frame| crate::paths::shown_path(&frame)),
+                    "frame_pattern": png_pattern(&self.path).map(|pattern| crate::paths::shown_path(&pattern)),
+                    "audio": audio.as_ref().map(|audio| crate::paths::shown_path(&audio)),
                     "exists": count > 0,
                     "size_bytes": frame_bytes + audio_bytes,
                     "frames": count,

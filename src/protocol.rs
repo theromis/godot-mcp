@@ -132,6 +132,12 @@ impl ToolResult {
         }
     }
 
+    /// A success as a JSON object, the form every tool answers in: clients read fields, and a
+    /// sentence for a person stands in `message`.
+    pub fn json(answer: &Value) -> Self {
+        Self::text(serde_json::to_string_pretty(answer).unwrap_or_else(|_| answer.to_string()))
+    }
+
     pub fn error(message: impl Into<String>, recovery_hints: &[&str]) -> Self {
         let mut text = format!("Error: {}", message.into());
         if !recovery_hints.is_empty() {

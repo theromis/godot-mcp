@@ -990,7 +990,7 @@ async fn launch_editor_uses_the_project_in_a_child_of_the_working_directory() {
 
     assert!(!result.is_error, "{}", text(&result));
     assert!(
-        text(&result).contains(&app.display().to_string()),
+        text(&result).contains(&app.to_string_lossy().replace('\\', "/")),
         "{}",
         text(&result)
     );
@@ -1032,7 +1032,7 @@ async fn launch_editor_does_not_open_a_second_editor_on_a_connected_project() {
         )
         .await;
     assert!(
-        text(&other).contains("launched successfully"),
+        text(&other).contains("\"launched\": true"),
         "{}",
         text(&other)
     );
@@ -3688,10 +3688,8 @@ async fn start_fake_run(manager: &Arc<ToolManager>, project: &Path) -> String {
         )
         .await;
     assert!(!started.is_error, "{}", text(&started));
-    text(&started)
-        .split("run_id: ")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
+    script_answer(&started)["run_id"]
+        .as_str()
         .expect("the answer names the run id")
         .to_string()
 }
@@ -4414,12 +4412,7 @@ async fn a_root_name_is_data_in_the_file_fallback_as_it_is_in_the_editor() {
         )
         .await;
         assert!(!made.is_error, "{name:?}: {}", text(&made));
-        let reported = serde_json::to_string(kept).expect("name");
-        assert!(
-            text(&made).contains(&format!("root node named {reported}")),
-            "{name:?}: {}",
-            text(&made)
-        );
+        assert_eq!(script_answer(&made)["root_name"], kept, "{name:?}");
         let body = std::fs::read_to_string(project.path().join(&file)).expect("scene");
         assert!(
             body.contains(&format!("[node name={written} type=\"Node2D\"]")),
@@ -12248,4 +12241,180 @@ fn every_tool_named_in_the_sources_exists() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The success answer of `tool` as the JSON object it has to be.
+async fn object_of(manager: &Arc<ToolManager>, tool: &str, args: Value) -> Value {
+    let result = Arc::clone(manager).call_tool(tool, args).await;
+    let shown = text(&result);
+    assert!(!result.is_error, "{tool}: {shown}");
+    let answer: Value =
+        serde_json::from_str(&shown).unwrap_or_else(|error| panic!("{tool}: {error}: {shown}"));
+    assert!(answer.is_object(), "{tool}: {shown}");
+    answer
+}
+
+/// What a tool did is read from fields, without an editor as with one: the fields the editor's
+/// answer has are there, and a sentence for a person is in message.
+#[tokio::test]
+async fn answers_without_an_editor_are_objects_with_the_editors_fields() {
+    let project = project_dir();
+    let dir = project.path().to_string_lossy().replace('\\', "/");
+    let engine = tempfile::tempdir().expect("engine dir");
+    let manager = manager_in(project.path(), common::classifying_godot(engine.path()));
+
+    let absolute = project.path().join("levels/a.tscn");
+    let scene = object_of(
+        &manager,
+        "godot_create_scene",
+        json!({"scene_path": absolute, "root_type": "Node3D", "root_name": "Level"}),
+    )
+    .await;
+    assert_eq!(scene["created"], true, "{scene}");
+    assert_eq!(scene["scene_path"], "res://levels/a.tscn", "{scene}");
+    assert_eq!(scene["root_type"], "Node3D", "{scene}");
+    assert_eq!(scene["root_name"], "Level", "{scene}");
+    assert_eq!(scene["project_dir"], dir, "{scene}");
+    assert!(scene["message"].is_string(), "{scene}");
+
+    let resource = object_of(
+        &manager,
+        "godot_create_resource",
+        json!({"resource_path": "res://c.tres", "class_name": "Curve"}),
+    )
+    .await;
+    assert_eq!(resource["resource_path"], "res://c.tres", "{resource}");
+    assert_eq!(resource["class_name"], "Curve", "{resource}");
+    assert_eq!(resource["verified"], true, "{resource}");
+    assert!(
+        resource["uid"]
+            .as_str()
+            .is_some_and(|uid| uid.starts_with("uid://")),
+        "{resource}"
+    );
+
+    let key = "custom/title";
+    let first = object_of(
+        &manager,
+        "godot_set_project_setting",
+        json!({"key": key, "value": "Frog"}),
+    )
+    .await;
+    assert_eq!(first["key"], key, "{first}");
+    assert_eq!(first["saved"], true, "{first}");
+    assert_eq!(first["type"], "String", "{first}");
+    assert_eq!(first["previous"], Value::Null, "{first}");
+    let second = object_of(
+        &manager,
+        "godot_set_project_setting",
+        json!({"key": key, "value": "Toad"}),
+    )
+    .await;
+    assert_eq!(second["previous"], "Frog", "{second}");
+    let removed = object_of(
+        &manager,
+        "godot_set_project_setting",
+        json!({"key": key, "remove": true}),
+    )
+    .await;
+    assert_eq!(removed["removed"], true, "{removed}");
+    assert_eq!(removed["previous"], "Toad", "{removed}");
+    let again = object_of(
+        &manager,
+        "godot_set_project_setting",
+        json!({"key": key, "remove": true}),
+    )
+    .await;
+    assert_eq!(again["removed"], false, "{again}");
+    assert_eq!(again["previous"], Value::Null, "{again}");
+
+    let version = object_of(&manager, "godot_get_version", json!({})).await;
+    assert_eq!(version["source"], "godot", "{version}");
+    assert!(version["version_string"].is_string(), "{version}");
+}
+
+/// Scripts, runs and editors answer with fields too, so no client has to read a sentence.
+#[tokio::test]
+async fn scripts_runs_and_editors_answer_with_fields() {
+    let project = common::runnable_project_dir();
+    let dir = project.path().to_string_lossy().replace('\\', "/");
+    let manager = manager_in(project.path(), common::sleeping_godot(project.path()));
+
+    let run = object_of(
+        &manager,
+        "godot_run_project",
+        json!({"mode": "process", "headless": true}),
+    )
+    .await;
+    assert_eq!(run["mode"], "process", "{run}");
+    assert_eq!(run["project_dir"], dir, "{run}");
+    assert_eq!(run["held"], false, "{run}");
+    assert!(run["pid"].as_u64().is_some_and(|pid| pid > 0), "{run}");
+    let id = run["run_id"].as_str().expect("run id").to_string();
+    let stopped = Arc::clone(&manager)
+        .call_tool("godot_stop_project", json!({"run_id": id}))
+        .await;
+    assert!(!stopped.is_error, "{}", text(&stopped));
+
+    let editor = object_of(&manager, "godot_launch_editor", json!({})).await;
+    assert_eq!(editor["already_open"], false, "{editor}");
+    assert_eq!(editor["project_dir"], dir, "{editor}");
+    let pid = editor["pid"].as_u64().expect("pid");
+    let twice = object_of(&manager, "godot_launch_editor", json!({})).await;
+    assert_eq!(twice["already_open"], true, "{twice}");
+    assert_eq!(twice["pid"], pid, "{twice}");
+    let closed = object_of(&manager, "godot_close_editor", json!({"discard": true})).await;
+    assert_eq!(closed["closed"], true, "{closed}");
+    assert_eq!(closed["pid"], pid, "{closed}");
+
+    let checked = checked_manager(project.path(), quiet_godot(project.path()));
+    let script = object_of(
+        &checked,
+        "godot_create_script",
+        json!({"script_path": "res://a.gd", "extends_class": "Node"}),
+    )
+    .await;
+    assert_eq!(script["created"], true, "{script}");
+    assert_eq!(script["script_path"], "res://a.gd", "{script}");
+    assert_eq!(script["valid"], true, "{script}");
+    let valid = object_of(
+        &checked,
+        "godot_validate_script",
+        json!({"script_path": "res://a.gd"}),
+    )
+    .await;
+    assert_eq!(valid["valid"], true, "{valid}");
+    assert_eq!(valid["script_path"], "res://a.gd", "{valid}");
+    assert!(valid["message"].is_string(), "{valid}");
+}
+
+/// The answers of a connected editor are objects as well.
+#[tokio::test]
+async fn editor_play_and_the_editors_version_answer_with_fields() {
+    use common::{MockBridge, Reply};
+    let bridge = MockBridge::start(|command| match command["type"].as_str() {
+        Some("get_version") => Reply::Ok(json!({"version_string": "4.8-stable (official)"})),
+        Some("run_project") => Reply::Ok(json!({"running": true, "scene": "res://main.tscn"})),
+        _ => Reply::Err("unknown".into()),
+    })
+    .await;
+    let manager = editor_manager(&bridge);
+    let version = object_of(&manager, "godot_get_version", json!({})).await;
+    assert_eq!(version["source"], "editor", "{version}");
+    assert_eq!(version["version_string"], "4.8-stable (official)");
+    let play = object_of(
+        &manager,
+        "godot_run_project",
+        json!({"breakpoints": ["res://a.gd:3"]}),
+    )
+    .await;
+    assert_eq!(play["mode"], "editor", "{play}");
+    assert_eq!(play["run_id"], "editor", "{play}");
+    assert_eq!(play["scene"], "res://main.tscn", "{play}");
+    assert!(
+        play["notes"][0]
+            .as_str()
+            .is_some_and(|note| note.contains("breakpoints were not set")),
+        "{play}"
+    );
 }

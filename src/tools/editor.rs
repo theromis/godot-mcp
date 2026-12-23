@@ -4,7 +4,7 @@
 
 use super::{ToolManager, bridge_error_result, str_arg};
 use crate::error::McpError;
-use crate::paths::same_directory;
+use crate::paths::{same_directory, shown_path};
 use crate::protocol::ToolResult;
 use crate::util::lock;
 use serde_json::{Value, json};
@@ -124,7 +124,7 @@ impl ToolManager {
 
     /// Says which editor already has `project` open, or `None` when this server knows of none: it
     /// sees the editor its bridge reaches and those it launched itself.
-    pub(super) async fn open_editor_of(&self, project: &Path) -> Option<String> {
+    pub(super) async fn open_editor_of(&self, project: &Path) -> Option<Value> {
         let connected = self
             .bridge
             .send_command("get_project_info", json!({}))
@@ -135,21 +135,36 @@ impl ToolManager {
                     .and_then(Value::as_str)
                     .is_some_and(|dir| same_directory(project, Path::new(dir)))
             });
-        let shown = project.display();
+        let open = |pid: Option<u64>, connected: bool, message: String| {
+            json!({
+                "launched": false,
+                "already_open": true,
+                "pid": pid,
+                "connected": connected,
+                "project_dir": shown_path(project),
+                "message": message,
+            })
+        };
+        let dir = shown_path(project);
         if let Some(info) = connected {
             // Addons older than this answer do not send their process id.
-            let pid = info
-                .get("pid")
-                .and_then(Value::as_u64)
-                .map(|pid| format!(" (PID: {pid})"))
-                .unwrap_or_default();
-            return Some(format!(
-                "'{shown}' is already open in the Godot editor{pid} and connected to this server, so no second editor was started."
+            let pid = info.get("pid").and_then(Value::as_u64);
+            let named = pid.map(|pid| format!(" (PID: {pid})")).unwrap_or_default();
+            return Some(open(
+                pid,
+                true,
+                format!(
+                    "'{dir}' is already open in the Godot editor{named} and connected to this server, so no second editor was started."
+                ),
             ));
         }
         self.editors.running_for(project).map(|pid| {
-            format!(
-                "'{shown}' is already open in the Godot editor this server launched (PID: {pid}), so no second editor was started. That editor is not connected yet: it may still be starting, or its Godot MCP Bridge plugin is not enabled. godot_close_editor closes it."
+            open(
+                Some(u64::from(pid)),
+                false,
+                format!(
+                    "'{dir}' is already open in the Godot editor this server launched (PID: {pid}), so no second editor was started. That editor is not connected yet: it may still be starting, or its Godot MCP Bridge plugin is not enabled. godot_close_editor closes it."
+                ),
             )
         })
     }
@@ -273,17 +288,24 @@ impl ToolManager {
                 ],
             );
         }
-        let mut text = format!(
+        let mut message = format!(
             "Closed the Godot editor for '{dir}': PID {pid} exited after {:.1}s.",
             started.elapsed().as_secs_f64()
         );
         if !discarded.is_empty() {
-            text.push_str(&format!(
+            message.push_str(&format!(
                 " Discarded unsaved changes in: {}.",
                 discarded.join(", ")
             ));
         }
-        ToolResult::text(text)
+        ToolResult::json(&json!({
+            "closed": true,
+            "pid": pid,
+            "project_dir": dir,
+            "forced": false,
+            "discarded": discarded,
+            "message": message,
+        }))
     }
 
     async fn close_launched(
@@ -293,7 +315,7 @@ impl ToolManager {
         discard: bool,
         wait: Duration,
     ) -> ToolResult {
-        let shown = target.display();
+        let shown = shown_path(target);
         let Some(pid) = self.editors.running_for(target) else {
             let connected = match other_editor {
                 Some(dir) => format!("the editor connected to the bridge has '{dir}' open"),
@@ -335,15 +357,23 @@ impl ToolManager {
                 );
             }
         }
-        ToolResult::text(format!(
-            "Stopped the Godot editor this server launched for '{shown}' without its bridge: PID {pid} exited after {:.1}s{}. Changes it had not saved are lost.",
-            started.elapsed().as_secs_f64(),
-            if forced {
-                ", killed after it ignored the request to quit"
-            } else {
-                ""
-            }
-        ))
+        // What the editor had not saved cannot be asked without its bridge, so discarded is unknown.
+        ToolResult::json(&json!({
+            "closed": true,
+            "pid": pid,
+            "project_dir": shown,
+            "forced": forced,
+            "discarded": Value::Null,
+            "message": format!(
+                "Stopped the Godot editor this server launched for '{shown}' without its bridge: PID {pid} exited after {:.1}s{}. Changes it had not saved are lost.",
+                started.elapsed().as_secs_f64(),
+                if forced {
+                    ", killed after it ignored the request to quit"
+                } else {
+                    ""
+                }
+            ),
+        }))
     }
 
     async fn wait_for_exit(&self, pid: u32, within: Duration) -> bool {

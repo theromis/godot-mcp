@@ -149,8 +149,8 @@ pub async fn call(tools: &ToolManager, args: Value) -> ToolResult {
     let duration = (run.duration.as_secs_f64() * 10.0).round() / 10.0;
     let mut report = json!({
         "ok": ok,
-        "project_dir": project.display().to_string(),
-        "pack_path": pack.display().to_string(),
+        "project_dir": crate::paths::shown_path(&project),
+        "pack_path": crate::paths::shown_path(&pack),
         "scene": scene,
         "headless": headless,
         "seconds": seconds,

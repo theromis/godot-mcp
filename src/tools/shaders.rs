@@ -285,7 +285,7 @@ async fn create_file(tools: &ToolManager, args: &Value, code: &str) -> ToolResul
             "uid": uid,
             "source": "file",
             "editor_consulted": false,
-            "project_dir": project.display().to_string(),
+            "project_dir": crate::paths::shown_path(&project),
         }))
         .unwrap_or_default(),
     )

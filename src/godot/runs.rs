@@ -597,7 +597,7 @@ impl Run {
         json!({
             "run_id": self.id,
             "pid": self.pid.load(Ordering::Acquire),
-            "project": self.project.display().to_string(),
+            "project": crate::paths::shown_path(&self.project),
             "scene": self.scene,
             "user_args": self.user_args,
             "headless": self.headless,

@@ -61,10 +61,8 @@ fn godot_minor() -> u32 {
 }
 
 fn run_id_of(started: &ToolResult) -> String {
-    text_of(started)
-        .split("run_id: ")
-        .nth(1)
-        .and_then(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric()).next())
+    serde_json::from_str::<Value>(&text_of(started)).expect("JSON answer")["run_id"]
+        .as_str()
         .expect("run id")
         .to_string()
 }
@@ -5600,7 +5598,11 @@ async fn windowed_game_records_frames_as_png_files() {
             std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let (width, height) =
             png_size(&bytes).unwrap_or_else(|| panic!("{} is not a PNG", path.display()));
-        assert_eq!(frame["path"], path.display().to_string(), "{frame}");
+        assert_eq!(
+            frame["path"],
+            path.to_string_lossy().replace('\\', "/"),
+            "{frame}"
+        );
         assert_eq!(json_number(&frame["width"]), width as f64, "{frame}");
         assert_eq!(json_number(&frame["height"]), height as f64, "{frame}");
         assert!(
@@ -6263,12 +6265,8 @@ async fn created_scene_without_an_editor_loads_with_the_name_godot_keeps() {
         .await;
         let created_text = text_of(&created);
         assert!(!created.is_error, "{name:?}: {created_text}");
-        let quoted = created_text
-            .split("root node named ")
-            .nth(1)
-            .and_then(|rest| rest.split(") in ").next())
-            .unwrap_or_else(|| panic!("no name reported: {created_text}"));
-        reported.push(serde_json::from_str::<String>(quoted).expect("reported name"));
+        let answer: Value = serde_json::from_str(&created_text).expect("JSON answer");
+        reported.push(answer["root_name"].as_str().expect("root name").to_string());
     }
 
     let loaded = call(

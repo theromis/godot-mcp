@@ -15,7 +15,7 @@ use crate::cli_runner::{ClassKind, SettingType};
 use crate::error::McpError;
 use crate::godot::class_cache;
 use crate::godot::{UidCacheUpdate, record_uids};
-use crate::paths::{check_output, res_display, resolve_in_project, resolve_new_file};
+use crate::paths::{check_output, res_display, resolve_in_project, resolve_new_file, shown_path};
 use crate::protocol::{Tool, ToolResult};
 use crate::validation::{MAX_EXACT_INTEGER, inexact_integer};
 use serde_json::{Value, json};
@@ -159,7 +159,7 @@ fn create_project(args: &Value) -> ToolResult {
     match create_new_file(&target, &body) {
         Ok(()) => ToolResult::text(
             json!({
-                "project_path": directory,
+                "project_path": shown_path(&directory),
                 "created": "res://project.godot",
                 "name": name,
                 "next_step": "The project has no main scene, so it cannot be run yet: create a scene with godot_create_scene, then set application/run/main_scene to it with godot_set_project_setting (or name a scene in godot_run_project).",
@@ -270,23 +270,29 @@ async fn write_scene(tools: &ToolManager, args: &Value) -> ToolResult {
             );
         }
     }
-    let kind = match &script {
-        None => root_type.to_string(),
-        Some(script) => format!(
-            "global class {root_type}: a {native_type} root with {} attached{}",
+    let scene = res_display(&project, &file);
+    let mut answer = json!({
+        "created": true,
+        "scene_path": scene,
+        "root_type": root_type,
+        "root_name": root_name,
+        "source": "disk",
+        "project_dir": shown_path(&project),
+        "message": format!("Created {scene} as text, because no editor has this project open."),
+    });
+    if let Some(script) = &script {
+        answer["script"] = json!(script.res_path);
+        answer["message"] = json!(format!(
+            "Created {scene} as text, because no editor has this project open: a {native_type} root with {} attached{}.",
             script.res_path,
             if script.uid.is_some() {
                 " by its uid"
             } else {
                 ""
             }
-        ),
-    };
-    ToolResult::text(format!(
-        "Created {scene_path} ({kind}, root node named {}) in {} as text, because no editor has this project open.",
-        serde_json::to_string(&root_name).unwrap_or_default(),
-        project.display()
-    ))
+        ));
+    }
+    ToolResult::json(&answer)
 }
 
 /// A scene root of the project's global script class `class`, as the editor's Create Node
@@ -449,10 +455,11 @@ async fn create_resource(tools: &ToolManager, args: &Value) -> ToolResult {
                 }
             }
             let res_path = res_display(&project, &file);
-            let verified = match tools.cli.check_resource_load(&project, &res_path).await {
-                Ok(load) if load.loaded && load.class == class_name => {
-                    "Godot loads it (checked in a headless run)".to_string()
-                }
+            let (verified, check) = match tools.cli.check_resource_load(&project, &res_path).await {
+                Ok(load) if load.loaded && load.class == class_name => (
+                    true,
+                    "Godot loads it (checked in a headless run)".to_string(),
+                ),
                 Ok(load) => {
                     // The file is the one this call made, so removing it leaves the project as it was.
                     let _ = std::fs::remove_file(&file);
@@ -472,18 +479,26 @@ async fn create_resource(tools: &ToolManager, args: &Value) -> ToolResult {
                         ],
                     );
                 }
-                Err(error) => format!(
-                    "the load check could not run ({error}), so it is not verified that Godot loads it"
+                Err(error) => (
+                    false,
+                    format!(
+                        "the load check could not run ({error}), so it is not verified that Godot loads it"
+                    ),
                 ),
             };
             let cache = match record_uids(&project, &[(res_path.clone(), uid.clone())]) {
                 Ok(UidCacheUpdate::Recorded(_)) => " Its uid is recorded in .godot/uid_cache.bin.",
                 Ok(UidCacheUpdate::Missing) | Err(_) => "",
             };
-            ToolResult::text(format!(
-                "Created {res_path} ({class_name}, {uid}) in {} as text; {verified}.{cache} Open the editor to let Godot import it.",
-                project.display()
-            ))
+            ToolResult::json(&json!({
+                "resource_path": res_path,
+                "class_name": class_name,
+                "uid": uid,
+                "verified": verified,
+                "source": "disk",
+                "project_dir": shown_path(&project),
+                "message": format!("Created {res_path} as text; {check}.{cache} Open the editor to let Godot import it."),
+            }))
         }
         Err(error) => super::bridge_error_result(&error),
     }
@@ -1043,7 +1058,7 @@ async fn get_settings(tools: &ToolManager, args: &Value) -> ToolResult {
             ToolResult::text(
                 json!({
                     "source": "project.godot",
-                    "project_dir": project.display().to_string(),
+                    "project_dir": crate::paths::shown_path(&project),
                     "settings": read_settings(&text, prefix),
                     "truncated": false,
                 })
@@ -1250,13 +1265,7 @@ async fn write_setting_on_disk(
     if value.as_str().is_some_and(looks_like_value_text) && rendered.starts_with('"') {
         note = " It is stored as a String; for the Godot value this text describes, set it again with value_text and replace_type: true.".to_string();
     }
-    save_setting(
-        path,
-        &put_setting(&original, key, &rendered),
-        key,
-        &rendered,
-        &note,
-    )
+    save_setting(path, &original, key, &rendered, &note)
 }
 
 fn bad_key() -> ToolResult {
@@ -1283,12 +1292,50 @@ fn looks_like_value_text(text: &str) -> bool {
         && text.ends_with(')')
 }
 
-fn save_setting(path: &Path, text: &str, key: &str, rendered: &str, note: &str) -> ToolResult {
-    match std::fs::write(path, text) {
-        Ok(()) => ToolResult::text(format!(
-            "Set {key} = {rendered} in {}.{note} Reopen the project in the editor to pick it up.",
-            path.display()
-        )),
+/// A stored value as the editor reports one: text, a flag or a number as such, any other value as
+/// the text project.godot holds.
+fn reported_setting(stored: Option<&str>) -> Value {
+    let Some(stored) = stored.map(str::trim) else {
+        return Value::Null;
+    };
+    match StoredKind::of(stored) {
+        StoredKind::Text => json!(plain_value(stored)),
+        StoredKind::Flag => json!(stored == "true"),
+        StoredKind::Whole | StoredKind::Fraction => {
+            serde_json::from_str(stored).unwrap_or_else(|_| json!(stored))
+        }
+        StoredKind::Structured => json!(stored),
+    }
+}
+
+/// The Godot type of a stored value, as the editor names it.
+fn stored_type(stored: &str) -> &str {
+    let stored = stored.trim();
+    match StoredKind::of(stored) {
+        StoredKind::Text => "String",
+        StoredKind::Flag => "bool",
+        StoredKind::Whole => "int",
+        StoredKind::Fraction => "float",
+        StoredKind::Structured if stored.starts_with('{') => "Dictionary",
+        StoredKind::Structured if stored.starts_with('[') => "Array",
+        StoredKind::Structured if stored.starts_with("&\"") => "StringName",
+        StoredKind::Structured if stored.starts_with("^\"") => "NodePath",
+        StoredKind::Structured => stored.split(['(', '[']).next().unwrap_or(stored),
+    }
+}
+
+fn save_setting(path: &Path, original: &str, key: &str, rendered: &str, note: &str) -> ToolResult {
+    match std::fs::write(path, put_setting(original, key, rendered)) {
+        Ok(()) => ToolResult::json(&json!({
+            "key": key,
+            "saved": true,
+            "type": stored_type(rendered),
+            "stored": rendered,
+            "previous": reported_setting(stored_setting(original, key).as_deref()),
+            "source": "project.godot",
+            "project_dir": path.parent().map(shown_path),
+            "message": format!("Set {key} = {rendered}.{note} Reopen the project in the editor to pick it up."),
+        })),
         Err(error) => ToolResult::error(
             format!("Failed to write {}: {error}", path.display()),
             &["Check that project.godot is writable"],
@@ -1341,13 +1388,7 @@ async fn write_setting_text_on_disk(
         Ok(rendered) => rendered,
         Err(problem) => return problem,
     };
-    save_setting(
-        path,
-        &put_setting(&original, key, &rendered),
-        key,
-        &rendered,
-        "",
-    )
+    save_setting(path, &original, key, &rendered, "")
 }
 
 /// The text to store for a parsed value text, or the refusal: a value of another type than the
@@ -1398,16 +1439,24 @@ fn remove_setting_on_disk(path: &Path, key: &str) -> ToolResult {
     }
     let original = std::fs::read_to_string(path).unwrap_or_default();
     let Some(previous) = stored_setting(&original, key) else {
-        return ToolResult::text(format!(
-            "{key} is not stored in {}; nothing was removed.",
-            path.display()
-        ));
+        return ToolResult::json(&json!({
+            "key": key,
+            "removed": false,
+            "previous": Value::Null,
+            "source": "project.godot",
+            "project_dir": path.parent().map(shown_path),
+            "message": format!("{key} is not stored in project.godot; nothing was removed."),
+        }));
     };
     match std::fs::write(path, drop_setting(&original, key)) {
-        Ok(()) => ToolResult::text(format!(
-            "Removed {key} (it was {previous}) from {}. Reopen the project in the editor to pick it up.",
-            path.display()
-        )),
+        Ok(()) => ToolResult::json(&json!({
+            "key": key,
+            "removed": true,
+            "previous": reported_setting(Some(&previous)),
+            "source": "project.godot",
+            "project_dir": path.parent().map(shown_path),
+            "message": format!("Removed {key} (it was {previous}). Reopen the project in the editor to pick it up."),
+        })),
         Err(error) => ToolResult::error(
             format!("Failed to write {}: {error}", path.display()),
             &["Check that project.godot is writable"],

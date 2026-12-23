@@ -46,7 +46,10 @@ pub(super) async fn record(tools: &ToolManager, args: &Value) -> ToolResult {
     };
     let mut params = params_without_run(args);
     if let Some(map) = params.as_object_mut() {
-        map.insert("directory".into(), json!(directory.display().to_string()));
+        map.insert(
+            "directory".into(),
+            json!(crate::paths::shown_path(&directory)),
+        );
         map.insert("frames".into(), json!(frames));
         map.insert("every".into(), json!(every));
         map.insert("max_dimension".into(), json!(max_dimension));
@@ -94,14 +97,17 @@ pub(super) async fn record(tools: &ToolManager, args: &Value) -> ToolResult {
         let mut item = object.clone();
         item.insert("index".into(), json!(index));
         item.insert("file".into(), json!(format!("frame-{index:04}.png")));
-        item.insert("path".into(), json!(path.display().to_string()));
+        item.insert("path".into(), json!(crate::paths::shown_path(&path)));
         frames_out.push(Value::Object(item));
     }
     let rate = recording_rate(&frames_out);
     let video = encode_video(&directory, format, frames, &rate).await;
     let mut body = value;
     if let Some(object) = body.as_object_mut() {
-        object.insert("directory".into(), json!(directory.display().to_string()));
+        object.insert(
+            "directory".into(),
+            json!(crate::paths::shown_path(&directory)),
+        );
         object.insert("count".into(), json!(frames));
         object.insert("frames".into(), Value::Array(frames_out));
         object.insert("video".into(), video);
@@ -295,7 +301,7 @@ async fn encode_video_with(
     match outcome {
         Ok(Ok(output)) if output.status.success() && video_path.is_file() => json!({
             "format": format,
-            "path": video_path.display().to_string(),
+            "path": crate::paths::shown_path(&video_path),
             "ffmpeg": "used",
         }),
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {

@@ -6,7 +6,7 @@ use super::{ToolManager, str_arg};
 use crate::addon::{self, Installed, SERVER_VERSION};
 use crate::bridge_protocol::{UNKNOWN_COMMAND, unknown_parameter_in};
 use crate::error::McpError;
-use crate::paths::same_directory;
+use crate::paths::{same_directory, shown_path};
 use crate::protocol::{Tool, ToolContent, ToolResult};
 use crate::util::lock;
 use serde_json::{Value, json};
@@ -103,7 +103,7 @@ pub async fn call(tools: &ToolManager, args: Value) -> ToolResult {
         }
         let closed = tools
             .handle_close_editor(json!({
-                "project_path": project.display().to_string(),
+                "project_path": shown_path(&project),
                 "discard": discard,
             }))
             .await;
@@ -279,7 +279,7 @@ fn report_value(
         )
     });
     json!({
-        "project_dir": project.display().to_string(),
+        "project_dir": shown_path(&project),
         "previous_version": previous.describe(),
         "version": SERVER_VERSION,
         "installed": installation.is_some_and(addon::Installation::changed),

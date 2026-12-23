@@ -129,7 +129,7 @@ async fn list(tools: &ToolManager, args: &Value) -> ToolResult {
         Err(result) => return result,
     };
     let mut report = json!({
-        "project_dir": project.display().to_string(),
+        "project_dir": crate::paths::shown_path(&project),
         "file_exists": answer.get("file_exists").cloned().unwrap_or(json!(false)),
         "presets": answer.get("presets").cloned().unwrap_or(json!([])),
     });
@@ -234,7 +234,7 @@ async fn set(tools: &ToolManager, args: &Value) -> ToolResult {
         Some(code) => return presets_unusable(code, &answer, &project),
     }
     let mut report = json!({
-        "project_dir": project.display().to_string(),
+        "project_dir": crate::paths::shown_path(&project),
         "created": answer.get("created").cloned().unwrap_or(json!(false)),
         "changed": answer.get("changed").cloned().unwrap_or(json!([])),
         "new_options": answer.get("new_options").cloned().unwrap_or(json!([])),
@@ -395,11 +395,11 @@ async fn export(tools: &ToolManager, args: &Value) -> ToolResult {
     }
 
     let mut report = json!({
-        "project_dir": project.display().to_string(),
+        "project_dir": crate::paths::shown_path(&project),
         "preset": preset_name,
         "platform": platform,
         "mode": mode_name(mode),
-        "output_path": output.display().to_string(),
+        "output_path": crate::paths::shown_path(&output),
     });
     if let Some(path) = &chosen {
         report["godot_path"] = json!(path.display().to_string());

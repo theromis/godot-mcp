@@ -125,7 +125,7 @@ pub(super) async fn read_file(tools: &ToolManager, args: &Value, kind: &TextKind
             "dirty": false,
             "editor_consulted": false,
             "version": label(&script.text),
-            "project_dir": script.project.display().to_string(),
+            "project_dir": crate::paths::shown_path(&script.project),
         }))
         .unwrap_or_default(),
     )
@@ -219,7 +219,7 @@ pub(super) async fn edit_file(tools: &ToolManager, args: &Value, kind: &TextKind
         "version": label(&edited),
         "source": "file",
         "editor_consulted": false,
-        "project_dir": script.project.display().to_string(),
+        "project_dir": crate::paths::shown_path(&script.project),
     });
     // Without the editor nothing else registers a class_name the edit added or renamed.
     if script.res_path.ends_with(".gd") {

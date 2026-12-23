@@ -530,6 +530,7 @@ fn script_run_result(
         "import_warning": import_warning,
         "overlapped": repair.overlapped.then_some(OVERLAP_NOTE),
     });
+    // A warning stands before the object: data a script lost must not be found by chance.
     let mut text = serde_json::to_string_pretty(&body).unwrap_or(summary);
     if let Some(warning) = import_warning {
         text = format!("{warning}\n{text}");
@@ -801,6 +802,11 @@ impl From<ToolResult> for ScriptCheck {
 impl ToolManager {
     pub(super) async fn handle_validate_script(&self, args: Value) -> ToolResult {
         match self.check_script(&args).await {
+            ScriptCheck::Checked(result) if !result.is_error => ToolResult::json(&json!({
+                "script_path": str_arg(&args, "script_path"),
+                "valid": true,
+                "message": super::message_of(&result),
+            })),
             ScriptCheck::Checked(result) | ScriptCheck::NoEngine(result) => result,
         }
     }

@@ -520,7 +520,7 @@ impl Plan {
             "binary_references": self.binary.iter().map(|(now, _)| now.clone()).collect::<Vec<_>>(),
             "refused": self.refused,
             "warnings": self.warnings,
-            "project_dir": self.project.display().to_string(),
+            "project_dir": crate::paths::shown_path(&self.project),
         })
     }
 }
@@ -1067,7 +1067,7 @@ fn execute(plan: &Plan, editor: bool) -> Value {
         "binary_references": plan.binary.iter().map(|(_, later)| later.clone()).collect::<Vec<_>>(),
         "refused": [],
         "rescan_needed": !editor,
-        "project_dir": plan.project.display().to_string(),
+        "project_dir": crate::paths::shown_path(&plan.project),
     });
     if !unwritten.is_empty() {
         report["unwritten"] = json!(unwritten);

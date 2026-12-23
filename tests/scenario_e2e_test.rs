@@ -61,10 +61,8 @@ async fn call(tools: &Arc<ToolManager>, name: &str, args: Value) -> ToolResult {
 }
 
 fn run_id_of(started: &ToolResult) -> String {
-    text_of(started)
-        .split("run_id: ")
-        .nth(1)
-        .and_then(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric()).next())
+    serde_json::from_str::<Value>(&text_of(started)).expect("JSON answer")["run_id"]
+        .as_str()
         .expect("run id")
         .to_string()
 }
