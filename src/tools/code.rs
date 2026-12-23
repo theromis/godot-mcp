@@ -115,10 +115,17 @@ async fn code_at(tools: &ToolManager, args: &Value, op: CodeOp) -> ToolResult {
     let character = position_arg(args, "character");
     let result = match op {
         CodeOp::Complete => {
-            tools
+            let answer = tools
                 .lsp
                 .complete(&project, external_ok, &file, line, character)
-                .await
+                .await;
+            let source = tokio::fs::read_to_string(&file).await.unwrap_or_default();
+            return match answer {
+                Ok(raw) => ToolResult::text(
+                    compact_completion(&raw, &typed_before(&source, line, character)).to_string(),
+                ),
+                Err(error) => runtime_error(&error),
+            };
         }
         CodeOp::Definition => {
             tools
@@ -134,6 +141,119 @@ async fn code_at(tools: &ToolManager, args: &Value, op: CodeOp) -> ToolResult {
         }
     };
     text_result(result)
+}
+
+/// The most suggestions one completion answers.
+const COMPLETION_LIMIT: usize = 200;
+
+/// The part of a name written directly before a position that counts from 1.
+fn typed_before(source: &str, line: u32, character: u32) -> String {
+    let index = |position: u32| usize::try_from(position.saturating_sub(1)).unwrap_or(usize::MAX);
+    let before: Vec<char> = source
+        .lines()
+        .nth(index(line))
+        .unwrap_or_default()
+        .chars()
+        .take(index(character))
+        .collect();
+    let start = before
+        .iter()
+        .rposition(|letter| !(letter.is_alphanumeric() || *letter == '_'))
+        .map_or(0, |found| found + 1);
+    before[start..].iter().collect()
+}
+
+/// The suggestions of a completion without what the language server adds for an editor: every raw
+/// item repeats the request. Godot does not narrow the list by what was typed, so a list too long
+/// for an answer is narrowed here.
+fn compact_completion(raw: &Value, typed: &str) -> Value {
+    let items = raw["result"]
+        .as_array()
+        .or_else(|| raw["result"]["items"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let typed = typed.to_lowercase();
+    let narrow = items.len() > COMPLETION_LIMIT && !typed.is_empty();
+    let matching: Vec<&Value> = items
+        .iter()
+        .filter(|item| {
+            !narrow
+                || item["label"]
+                    .as_str()
+                    .is_some_and(|label| label.to_lowercase().contains(&typed))
+        })
+        .collect();
+    let shown: Vec<Value> = matching
+        .iter()
+        .take(COMPLETION_LIMIT)
+        .map(|item| completion_item(item))
+        .collect();
+    let mut answer = json!({"total": items.len()});
+    if shown.len() < items.len() {
+        answer["note"] = json!(if narrow {
+            format!(
+                "{} of the {} suggestions contain '{typed}'; {} are listed",
+                matching.len(),
+                items.len(),
+                shown.len()
+            )
+        } else {
+            format!(
+                "The first {} suggestions are listed. Write the beginning of the name in the script and ask at its end to narrow them",
+                shown.len()
+            )
+        });
+    }
+    answer["result"] = Value::Array(shown);
+    answer
+}
+
+fn completion_item(item: &Value) -> Value {
+    let mut compact = json!({"label": item["label"]});
+    if let Some(kind) = item["kind"].as_u64() {
+        compact["kind"] = completion_kind(kind).map_or_else(|| json!(kind), |name| json!(name));
+    }
+    let text = |key: &str| item[key].as_str().filter(|text| !text.is_empty());
+    if let Some(insert) = text("insertText").filter(|insert| item["label"] != *insert) {
+        compact["insert"] = json!(insert);
+    }
+    if let Some(detail) = text("detail") {
+        compact["detail"] = json!(detail);
+    }
+    compact
+}
+
+/// The name the language server protocol gives a kind of suggestion.
+fn completion_kind(kind: u64) -> Option<&'static str> {
+    const NAMES: [&str; 25] = [
+        "text",
+        "method",
+        "function",
+        "constructor",
+        "field",
+        "variable",
+        "class",
+        "interface",
+        "module",
+        "property",
+        "unit",
+        "value",
+        "enum",
+        "keyword",
+        "snippet",
+        "color",
+        "file",
+        "reference",
+        "folder",
+        "enum_member",
+        "constant",
+        "struct",
+        "event",
+        "operator",
+        "type_parameter",
+    ];
+    let index = usize::try_from(kind).ok()?.checked_sub(1)?;
+    NAMES.get(index).copied()
 }
 
 async fn script_file(
@@ -517,6 +637,60 @@ fn position_arg(args: &Value, key: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_completion_item_keeps_what_it_says_and_not_the_request() {
+        let raw = json!({"result": [
+            {"data": {"context": {}, "position": {}, "textDocument": {}},
+             "insertText": "position", "label": "position", "kind": 10, "detail": ""},
+            {"data": {}, "insertText": "move_and_slide()", "label": "move_and_slide(\u{2026})",
+             "kind": 2, "detail": "bool"},
+        ]});
+        assert_eq!(
+            compact_completion(&raw, ""),
+            json!({"total": 2, "result": [
+                {"label": "position", "kind": "property"},
+                {"label": "move_and_slide(\u{2026})", "kind": "method",
+                 "insert": "move_and_slide()", "detail": "bool"},
+            ]})
+        );
+        // No suggestion at all is an empty list.
+        assert_eq!(
+            compact_completion(&json!({"result": null}), ""),
+            json!({"total": 0, "result": []})
+        );
+    }
+
+    #[test]
+    fn a_long_completion_list_is_narrowed_by_what_was_typed() {
+        let mut items: Vec<Value> = (0..COMPLETION_LIMIT)
+            .map(|index| json!({"label": format!("Other{index}"), "kind": 7}))
+            .collect();
+        items.push(json!({"label": "AnimatedSprite2D", "kind": 7}));
+        let raw = json!({ "result": items });
+        let narrowed = compact_completion(&raw, "sprite");
+        assert_eq!(narrowed["result"][0]["label"], "AnimatedSprite2D");
+        assert_eq!(narrowed["result"].as_array().map(Vec::len), Some(1));
+        assert_eq!(narrowed["total"], COMPLETION_LIMIT + 1);
+        assert!(narrowed["note"].is_string(), "{narrowed}");
+        // Nothing typed: the first ones, and the answer says how to see the rest.
+        let cut = compact_completion(&raw, "");
+        assert_eq!(
+            cut["result"].as_array().map(Vec::len),
+            Some(COMPLETION_LIMIT)
+        );
+        assert!(cut["note"].is_string(), "{cut}");
+    }
+
+    #[test]
+    fn the_typed_part_of_a_name_ends_at_the_position() {
+        let text = "extends Node\n\tvar x = \u{e9}.get_no\n";
+        assert_eq!(typed_before(text, 2, 18), "get_no");
+        assert_eq!(typed_before(text, 2, 15), "get");
+        assert_eq!(typed_before(text, 2, 12), "");
+        assert_eq!(typed_before(text, 1, 100), "Node");
+        assert_eq!(typed_before(text, 9, 1), "");
+    }
 
     #[test]
     fn addon_warnings_are_hidden_unless_the_project_turns_exclude_addons_off() {

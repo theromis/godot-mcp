@@ -457,22 +457,26 @@ impl ToolManager {
     pub(super) async fn handle_run_status(&self) -> ToolResult {
         let processes = self.games.status();
         let ended = self.games.ended_runs();
+        let managed = processes.iter().any(|run| run["running"] == true);
         let answer = match self.bridge.send_command("get_run_status", json!({})).await {
             Ok(mut combined) => {
                 if let Value::Object(map) = &mut combined {
+                    let playing = map.get("running") == Some(&Value::Bool(true));
+                    map.insert("running".into(), json!(playing || managed));
+                    map.insert("editor_play".into(), json!(playing));
                     map.insert("process_runs".into(), Value::Array(processes));
                 }
                 combined
             }
             // No editor is not a failure of this question: managed runs are still reported.
-            Err(McpError::BridgeUnavailable(detail)) => {
-                let nothing = processes.iter().all(|run| run["running"] != true);
+            Err(McpError::BridgeUnavailable(_)) => {
                 let mut answer = json!({
-                    "running": false,
-                    "editor": format!("not connected ({detail})"),
+                    "running": managed,
+                    "editor_play": false,
+                    "editor": "not connected",
                     "process_runs": processes,
                 });
-                if nothing {
+                if !managed {
                     answer["message"] =
                         json!(format!("Nothing is running.{}", ended_sentence(&ended)));
                 }

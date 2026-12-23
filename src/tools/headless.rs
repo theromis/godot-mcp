@@ -491,7 +491,7 @@ fn script_run_result(
         Some(sentence) => format!("{summary} {sentence}"),
         None => summary,
     };
-    let body = json!({
+    let body = crate::util::without_nulls(json!({
         "summary": summary,
         "exit_code": report.exit_code,
         "timed_out": report.timed_out,
@@ -529,7 +529,7 @@ fn script_run_result(
         })),
         "import_warning": import_warning,
         "overlapped": repair.overlapped.then_some(OVERLAP_NOTE),
-    });
+    }));
     // A warning stands before the object: data a script lost must not be found by chance.
     let mut text = serde_json::to_string_pretty(&body).unwrap_or(summary);
     if let Some(warning) = import_warning {

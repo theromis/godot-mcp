@@ -3791,13 +3791,14 @@ async fn stop_without_a_run_id_stops_every_run_and_says_what_it_stopped() {
         "{answer}"
     );
     // A stop answer names the run and how it ended, nothing more: no adapter, process details
-    // or debugger state, which godot_get_run_status has.
+    // or debugger state, which godot_get_run_status has. Only a run ended by a signal has one.
     for run in answer["stopped"]["runs"].as_array().expect("runs") {
         let mut keys: Vec<&str> = run
             .as_object()
             .expect("run")
             .keys()
             .map(String::as_str)
+            .filter(|key| *key != "signal")
             .collect();
         keys.sort_unstable();
         assert_eq!(
@@ -3809,8 +3810,7 @@ async fn stop_without_a_run_id_stops_every_run_and_says_what_it_stopped() {
                 "how_ended",
                 "last_stderr",
                 "run_id",
-                "scene",
-                "signal"
+                "scene"
             ],
             "{run}"
         );
@@ -4664,7 +4664,7 @@ async fn run_script_passes_fixed_fps_to_godot_only_when_asked() {
         .await,
     );
     assert!(!real_time.contains("--fixed-fps"), "{real_time}");
-    assert!(real_time.contains("\"fixed_fps\": null"), "{real_time}");
+    assert!(!real_time.contains("\"fixed_fps\""), "{real_time}");
 }
 
 #[tokio::test]
@@ -5514,7 +5514,7 @@ async fn run_script_reports_a_script_that_godot_did_not_load_as_a_failure() {
     .await;
     let fine_text = text(&fine);
     assert!(
-        fine_text.contains("\"load_error\": null") && !fine_text.contains("did not run"),
+        !fine_text.contains("\"load_error\"") && !fine_text.contains("did not run"),
         "{fine_text}"
     );
 }
@@ -12421,4 +12421,74 @@ async fn editor_play_and_the_editors_version_answer_with_fields() {
             .is_some_and(|note| note.contains("breakpoints were not set")),
         "{play}"
     );
+}
+
+/// `running` answers "does anything run", also for a game this server started itself, and the
+/// answer says nothing about what does not apply.
+#[tokio::test]
+async fn run_status_counts_managed_runs_and_leaves_empty_fields_out() {
+    let project = common::runnable_project_dir();
+    let tools = tempfile::tempdir().expect("tools dir");
+    let alone = manager_in(project.path(), common::sleeping_godot(tools.path()));
+    let idle = status_of(&alone).await;
+    assert_eq!(idle["running"], false, "{idle}");
+    assert_eq!(idle["editor_play"], false, "{idle}");
+    assert_eq!(idle["editor"], "not connected", "{idle}");
+
+    let id = start_fake_run(&alone, project.path()).await;
+    let status = status_of(&alone).await;
+    assert_eq!(status["running"], true, "{status}");
+    assert_eq!(status["editor_play"], false, "{status}");
+    let run = run_in(&status, &id);
+    let fields = run.as_object().expect("a run is an object");
+    let empty: Vec<&String> = fields
+        .iter()
+        .filter(|(_, value)| value.is_null())
+        .map(|(name, _)| name)
+        .collect();
+    assert!(empty.is_empty(), "{empty:?}: {run}");
+
+    for playing in [false, true] {
+        let bridge = common::MockBridge::start(run_state_bridge(playing)).await;
+        let status = status_of(&editor_manager(&bridge)).await;
+        assert_eq!(status["running"], playing, "{status}");
+        assert_eq!(status["editor_play"], playing, "{status}");
+    }
+    let bridge = common::MockBridge::start(run_state_bridge(false)).await;
+    let both = Arc::new(
+        ToolManager::new(
+            BridgeClient::new(bridge.port),
+            CliRunner::new(common::sleeping_godot(tools.path())),
+        )
+        .with_working_dir(project.path().to_path_buf()),
+    );
+    start_fake_run(&both, project.path()).await;
+    let status = status_of(&both).await;
+    assert_eq!(status["running"], true, "{status}");
+    assert_eq!(status["editor_play"], false, "{status}");
+}
+
+/// A script run without trouble is not answered with a list of what did not happen.
+#[tokio::test]
+async fn run_script_leaves_empty_fields_out() {
+    let project = project_dir();
+    write_script(project.path(), "boom.gd", b"extends SceneTree\n");
+    let tools = manager_in(project.path(), scripted_godot(project.path()));
+    let answer = text(
+        &call_with(
+            &tools,
+            json!({"script": "boom.gd", "project_path": project.path()}),
+        )
+        .await,
+    );
+    let body = run_script_body(&answer);
+    let empty: Vec<&String> = body
+        .as_object()
+        .expect("an object")
+        .iter()
+        .filter(|(_, value)| value.is_null())
+        .map(|(name, _)| name)
+        .collect();
+    assert!(empty.is_empty(), "{empty:?}: {body}");
+    assert!(body["exit_code"].is_number(), "{body}");
 }

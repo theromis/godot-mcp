@@ -1357,7 +1357,7 @@ fn build_catalog(feedback_mode: FeedbackMode) -> Vec<(Module, Vec<Tool>)> {
         ).destructive_idempotent(),
         tool(
             "godot_get_run_status",
-            "Whether the editor plays a scene, and the managed process runs with their user_args and, for a Movie Maker run, movie (path, size_bytes, frames, duration_seconds, finished).",
+            "running: whether anything runs; editor_play: whether the editor plays a scene; process_runs: the managed runs with their user_args and, for a Movie Maker run, movie (path, size_bytes, frames, duration_seconds, finished).",
             json!({}),
             &[],
         ).read_only(),

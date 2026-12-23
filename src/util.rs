@@ -1,3 +1,4 @@
+use serde_json::Value;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Locks a mutex, recovering the data if another thread panicked while holding it.
@@ -6,6 +7,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// safer than propagating the poison and taking the whole server down.
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An object without its fields that are null: what does not apply is left out of an answer.
+pub fn without_nulls(mut object: Value) -> Value {
+    if let Value::Object(fields) = &mut object {
+        fields.retain(|_, value| !value.is_null());
+    }
+    object
 }
 
 /// Runs file system work that may take long (a walk of a whole project) on Tokio's blocking

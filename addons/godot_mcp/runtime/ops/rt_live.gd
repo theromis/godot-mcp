@@ -185,7 +185,7 @@ static func get_node(rt: Node, params: Dictionary) -> Dictionary:
         "path": rt.path_of(node),
         "class": node.get_class(),
         "properties": props,
-        "groups": node.get_groups(),
+        "groups": _own_groups(node),
     }
     if not errors.is_empty():
         result["property_errors"] = errors
@@ -911,6 +911,12 @@ static func whole_number(raw: Variant) -> Dictionary:
 
 static func _need(rt: Node, params: Dictionary) -> Node:
     return rt.find_node(str(params.get("path", ".")))
+
+
+## The groups the game's author put the node in. The engine keeps groups of its own, whose names
+## begin with an underscore.
+static func _own_groups(node: Node) -> Array:
+    return node.get_groups().filter(func(group: StringName) -> bool: return not str(group).begins_with("_"))
 
 
 static func _signal_list(node: Node) -> Array:

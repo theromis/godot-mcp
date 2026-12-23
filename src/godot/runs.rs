@@ -13,7 +13,7 @@ use crate::godot::debug_ctl::{DebugCtl, StopInfo};
 use crate::godot::debug_session::{DebugSession, GameMessage};
 use crate::godot::error_tab::{self, ErrorTab};
 use crate::godot::movie::Movie;
-use crate::util::{lock, process_runs};
+use crate::util::{lock, process_runs, without_nulls};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -594,7 +594,7 @@ impl Run {
 
     fn summary(&self) -> Value {
         let ended = *lock(&self.ended);
-        json!({
+        without_nulls(json!({
             "run_id": self.id,
             "pid": self.pid.load(Ordering::Acquire),
             "project": crate::paths::shown_path(&self.project),
@@ -618,7 +618,7 @@ impl Run {
                 "can_step": stop.can_step,
                 "has_stack": stop.has_stack,
             })),
-        })
+        }))
     }
 
     /// What `godot_stop_project` lists about a run it stopped or that had ended before: which run,
@@ -626,7 +626,7 @@ impl Run {
     /// to run, and `godot_get_run_status` shows it while the game runs.
     fn ended_summary(&self) -> Value {
         let ended = *lock(&self.ended);
-        let mut summary = json!({
+        without_nulls(json!({
             "run_id": self.id,
             "scene": self.scene,
             "exit_code": ended.map(|ended| ended.code.unwrap_or(-1)),
@@ -635,12 +635,8 @@ impl Run {
             "ended_at": ended.map(|ended| ended.at),
             "how_ended": ended.map(|ended| ended.describe()),
             "last_stderr": self.last_stderr(),
-        });
-        let movie = self.movie_report();
-        if !movie.is_null() {
-            summary["movie"] = movie;
-        }
-        summary
+            "movie": self.movie_report(),
+        }))
     }
 
     /// The adapter the game announced. A run that has ended keeps whether it loaded and why it

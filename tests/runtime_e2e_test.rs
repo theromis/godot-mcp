@@ -11237,3 +11237,50 @@ async fn a_resumed_game_is_not_reported_as_still_stopped() {
     let ended = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
     assert!(!ended.is_error, "{}", text_of(&ended));
 }
+
+/// The answers about a node and a completion hold what was asked for: not the groups the engine
+/// keeps for itself, and not the request repeated in every suggestion.
+#[tokio::test]
+#[ignore = "needs GODOT_PATH pointing at a Godot 4.5+ executable"]
+async fn node_groups_and_completions_come_without_engine_internals() {
+    let (project, tools, run_id) = game_with_script(
+        "extends Node2D\n\nfunc _ready() -> void:\n\tadd_to_group(\"actors\")\n\tset_process_input(true)\n",
+    )
+    .await;
+    let read = call(
+        &tools,
+        "godot_game_get",
+        json!({"run_id": run_id, "path": "."}),
+    )
+    .await;
+    let _ = call(&tools, "godot_stop_project", json!({"run_id": run_id})).await;
+    assert!(!read.is_error, "{}", text_of(&read));
+    assert_eq!(json_of(&read)["groups"], json!(["actors"]));
+
+    std::fs::write(
+        project.path().join("scripts/words.gd"),
+        "extends Node2D\n\n\nfunc _ready() -> void:\n\tself.\n",
+    )
+    .expect("script");
+    let completed = call(
+        &tools,
+        "godot_code_complete",
+        json!({"project_path": project.path(), "script_path": "res://scripts/words.gd",
+               "line": 5, "character": 7}),
+    )
+    .await;
+    assert!(!completed.is_error, "{}", text_of(&completed));
+    let body = json_of(&completed);
+    let items = body["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"));
+    let position = items
+        .iter()
+        .find(|item| item["label"] == "position")
+        .unwrap_or_else(|| panic!("{body}"));
+    assert!(position["kind"].is_string(), "{position}");
+    assert!(
+        items.iter().all(|item| item.get("data").is_none()),
+        "{body}"
+    );
+}
