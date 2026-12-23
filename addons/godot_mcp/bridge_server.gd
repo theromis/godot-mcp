@@ -2500,6 +2500,12 @@ func connect_signal(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> 
     if not target.has_method(method_name):
         send_error(peer, cmd_id, "Node '%s' has no method '%s'; attach a script that defines it first" % [str(params.get("target_path", ".")), method_name])
         return
+    var mismatch: String = _signal_mismatch(source, signal_name, target, method_name)
+    # A script may emit a signal it declared without parameters with any arguments.
+    var loose: bool = _signal_argument_count(source, signal_name) == 0 and not ClassDB.class_has_signal(source.get_class(), signal_name)
+    if not mismatch.is_empty() and not loose:
+        send_error(peer, cmd_id, mismatch + ". Every emission would fail: give the method the signal's arguments")
+        return
     var callable := Callable(target, method_name)
     if source.is_connected(signal_name, callable):
         send_error(peer, cmd_id, "Signal '%s' is already connected to '%s'" % [signal_name, method_name])
@@ -2520,9 +2526,42 @@ func connect_signal(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> 
         source.connect(signal_name, callable, CONNECT_PERSIST)
     mark_scene_dirty()
     var answer: Dictionary = {"signal": signal_name, "method": method_name}
+    if not mismatch.is_empty():
+        answer["warning"] = mismatch + ". The call works only if the script emits the signal with matching arguments"
     if not locked.is_empty():
         answer["made_editable"] = editable_paths(root, locked)
     send_success(peer, cmd_id, answer)
+
+func _signal_argument_count(source: Object, signal_name: String) -> int:
+    for info: Dictionary in source.get_signal_list():
+        if str(info.get("name", "")) == signal_name:
+            return (info.get("args", []) as Array).size()
+    return 0
+
+## Why `method_name` cannot take the arguments `signal_name` sends; empty when it can. A method
+## may be listed more than once (an override and what it overrides): one that fits is enough,
+## because an override takes at least what the overridden method takes.
+func _signal_mismatch(source: Object, signal_name: String, target: Object, method_name: String) -> String:
+    var sent: int = _signal_argument_count(source, signal_name)
+    var fewest: int = -1
+    var most: int = 0
+    for info: Dictionary in target.get_method_list():
+        if str(info.get("name", "")) != method_name:
+            continue
+        if int(info.get("flags", 0)) & METHOD_FLAG_VARARG:
+            return ""
+        var accepted: int = (info.get("args", []) as Array).size()
+        var required: int = accepted - (info.get("default_args", []) as Array).size()
+        if sent >= required and sent <= accepted:
+            return ""
+        fewest = required if fewest < 0 else mini(fewest, required)
+        most = maxi(most, accepted)
+    if fewest < 0:
+        return ""
+    var takes: String = "no arguments" if most == 0 else ("1 argument" if most == 1 else "%d arguments" % most)
+    if fewest != most:
+        takes = "%d to %d arguments" % [fewest, most]
+    return "Signal '%s' sends %d argument(s), but method '%s' takes %s" % [signal_name, sent, method_name, takes]
 
 func list_signals(peer: WebSocketPeer, cmd_id: String, params: Dictionary) -> void:
     var root: Node = scene_root_or_error(peer, cmd_id)

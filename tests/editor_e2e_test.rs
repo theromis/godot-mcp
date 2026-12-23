@@ -8258,3 +8258,76 @@ async fn a_scene_that_does_not_open_says_why_and_leaves_the_active_tab() {
         "{open}"
     );
 }
+
+/// Godot connects a method that cannot take the signal's arguments, and then reports an error at
+/// every emission, in the running game only.
+#[tokio::test]
+#[ignore = "needs a Godot editor"]
+async fn a_signal_is_not_connected_to_a_method_that_cannot_take_its_arguments() {
+    let editor = start_editor_with(
+        None,
+        "",
+        &[
+            (
+                "taker.gd",
+                "extends Node\n\nsignal scored(points: int, by: Node)\nsignal loose\n\n\
+                 func none() -> void:\n\tpass\n\n\
+                 func one(_a: Variant) -> void:\n\tpass\n\n\
+                 func two(_a: Variant, _b: Variant) -> void:\n\tpass\n\n\
+                 func three(_a: Variant, _b: Variant, _c: Variant) -> void:\n\tpass\n\n\
+                 func spare(_a: Variant, _b: Variant, _c: Variant = null) -> void:\n\tpass\n\n\
+                 func any_number(...rest: Array) -> void:\n\tprint(rest)\n",
+            ),
+            (
+                "heir.gd",
+                "extends \"res://taker.gd\"\n\nfunc two(_a: Variant, _b: Variant, _c: Variant = null) -> void:\n\tpass\n",
+            ),
+            (
+                "signals.tscn",
+                "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://heir.gd\" id=\"1\"]\n\n[node name=\"Signals\" type=\"Node\"]\nscript = ExtResource(\"1\")\n",
+            ),
+        ],
+        "",
+    )
+    .await;
+    let bridge = &editor.bridge;
+    bridge
+        .send_command("open_scene", json!({"scene_path": "res://signals.tscn"}))
+        .await
+        .expect("open");
+    let connect = |signal: &'static str, method: &'static str| {
+        bridge.send_command(
+            "connect_signal",
+            json!({"node_path": ".", "target_path": ".", "signal_name": signal, "method": method}),
+        )
+    };
+    for (signal, method, counts) in [
+        ("scored", "none", "takes no arguments"),
+        ("scored", "one", "takes 1 argument"),
+        ("scored", "three", "takes 3 arguments"),
+        ("child_entered_tree", "none", "takes no arguments"),
+        // An engine method.
+        ("ready", "add_child", "takes 1 to 3 arguments"),
+    ] {
+        expect_error(connect(signal, method).await, counts);
+    }
+    for (signal, method) in [
+        ("scored", "two"),
+        ("scored", "spare"),
+        ("scored", "any_number"),
+        ("child_entered_tree", "one"),
+        ("ready", "none"),
+    ] {
+        let connected = connect(signal, method).await;
+        let answer = connected.unwrap_or_else(|error| panic!("{signal} -> {method}: {error}"));
+        assert!(answer.get("warning").is_none(), "{answer}");
+    }
+    // A script may emit a signal it declared without parameters with any arguments.
+    let loose = connect("loose", "one").await.expect("loose signal");
+    assert!(
+        loose["warning"]
+            .as_str()
+            .is_some_and(|text| text.contains("takes 1 argument")),
+        "{loose}"
+    );
+}
